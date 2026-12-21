@@ -199,7 +199,8 @@ int main(void) {
     cfg.analog.rt_enabled    = 1;
     cfg.analog.rt_press_mm   = 0.30f;
     cfg.analog.rt_release_mm = 0.30f;
-    cfg.analog.backplate_mm = 0.20f;      /* backplate at 3.80mm */
+    cfg.analog.backplate_mm[0] = 0.20f;      /* backplate at 3.80mm */
+    cfg.analog.backplate_mm[1] = 0.20f;
     /* No separate armed profile exists any more: while the latch is armed the
      * backplate is the switch and no rapid trigger runs. */
     analog_config_resolve(&cfg.analog);    /* release_mm follows actuation */
@@ -1004,6 +1005,40 @@ skip_t:
               "analog: {travel_mm: 4.0, actuation_mm: 0.2, "
               "conditional_actuation_mm: 3.5, backplate_mm: 0.75}\n",
               0, 0, "must not exceed the backplate" },
+            { "backplate_mm accepts [k1, k2]",
+              "pairs:\n  - {keys: [KEY_F, KEY_J], mode: analog}\n"
+              "analog: {travel_mm: 4.0, actuation_mm: 1.0, "
+              "backplate_mm: [0.15, 0.35]}\n", 1, 1, NULL },
+            { "backplate_mm list must have two entries (too short)",
+              "pairs:\n  - {keys: [KEY_F, KEY_J], mode: analog}\n"
+              "analog: {backplate_mm: [0.15]}\n",
+              0, 0, "list of two non-negative numbers" },
+            { "backplate_mm list must have two entries (too long)",
+              "pairs:\n  - {keys: [KEY_F, KEY_J], mode: analog}\n"
+              "analog: {backplate_mm: [0.15, 0.2, 0.25]}\n",
+              0, 0, "list of two non-negative numbers" },
+            { "backplate_mm list with negative value is refused",
+              "pairs:\n  - {keys: [KEY_F, KEY_J], mode: analog}\n"
+              "analog: {backplate_mm: [0.15, -0.1]}\n",
+              0, 0, "list of two non-negative numbers" },
+            { "backplate_mm list with zero k2 is refused",
+              "pairs:\n  - {keys: [KEY_F, KEY_J], mode: analog}\n"
+              "analog: {backplate_mm: [0.15, 0]}\n",
+              0, 0, "'analog.backplate_mm' (k2) must be greater than 0" },
+            { "backplate_mm list with k2 >= travel_mm is refused",
+              "pairs:\n  - {keys: [KEY_F, KEY_J], mode: analog}\n"
+              "analog: {travel_mm: 4.0, backplate_mm: [0.15, 4.0]}\n",
+              0, 0, "'analog.backplate_mm' (k2)" },
+            { "actuation_mm past k2 backplate is refused",
+              "pairs:\n  - {keys: [KEY_F, KEY_J], mode: analog}\n"
+              "analog: {travel_mm: 4.0, actuation_mm: 3.5, "
+              "backplate_mm: [0.2, 0.75]}\n",
+              0, 0, "backplate (k2)" },
+            { "conditional_actuation_mm past k2 backplate is refused",
+              "pairs:\n  - {keys: [KEY_F, KEY_J], mode: analog}\n"
+              "analog: {travel_mm: 4.0, actuation_mm: 0.2, "
+              "conditional_actuation_mm: 3.5, backplate_mm: [0.2, 0.75]}\n",
+              0, 0, "must not exceed the backplate (k2)" },
         };
         #undef PAIR_FJ
         char path[] = "/tmp/machinetest-XXXXXX";
@@ -1053,6 +1088,10 @@ skip_t:
                     expect_int("  per-pair mode, and the default",
                                yc.pair[0].mode == MODE_ANALOG &&
                                yc.pair[1].mode == MODE_LAST, 1);
+                if (strcmp(cf[i].what, "backplate_mm accepts [k1, k2]") == 0)
+                    expect_int("  k1/k2 backplate values parsed",
+                               yc.analog.backplate_mm[0] == 0.15f &&
+                               yc.analog.backplate_mm[1] == 0.35f, 1);
                 config_free(&yc);
             }
         }
@@ -1066,7 +1105,8 @@ skip_t:
         cfg.analog.travel_mm                = 4.00f;
         cfg.analog.actuation_mm             = 0.20f;
         cfg.analog.conditional_actuation_mm = 2.00f;
-        cfg.analog.backplate_mm             = 0.75f; /* backplate at 3.25mm */
+        cfg.analog.backplate_mm[0]          = 0.75f; /* backplate at 3.25mm */
+        cfg.analog.backplate_mm[1]          = 0.75f;
         cfg.analog.latch_debounce_ms        = 0.0f;
         cfg.analog.rt_enabled               = 1;
         cfg.analog.rt_press_mm              = 0.05f;
@@ -1138,6 +1178,93 @@ skip_t:
         expect_log("k2 reversal past press_mm below cond stays silent", "");
         sample(4.00f, 2.00f);
         expect_log("k2 reversal reaching cond fires", "X+");
+
+        cfg.analog = saved_analog;
+    }
+
+    puts("X. asymmetric backplate_mm: separate k1 and k2 backplate lines");
+    {
+        analog_config_t saved_analog = cfg.analog;
+        cfg.analog.travel_mm                = 4.00f;
+        cfg.analog.actuation_mm             = 1.00f;
+        cfg.analog.conditional_actuation_mm = 0.00f;
+        cfg.analog.backplate_mm[0]          = 0.10f; /* k1 backplate at 3.90mm */
+        cfg.analog.backplate_mm[1]          = 0.50f; /* k2 backplate at 3.50mm */
+        cfg.analog.latch_debounce_ms        = 0.0f;
+        cfg.analog.rt_enabled               = 1;
+        cfg.analog.rt_press_mm              = 0.50f;
+        cfg.analog.rt_release_mm            = 0.30f;
+        analog_config_resolve(&cfg.analog);
+
+        /* 1. Arming requires each key on its OWN backplate. */
+        fresh();
+        sample(3.70f, 3.60f);
+        expect_log("k1 short of 3.90, k2 past 3.50: both actuate, no arm",
+                   "Z+ X+");
+        expect_int("  not armed", ad.armed, 0);
+        sample(3.90f, 3.40f);
+        expect_log("k1 reaches 3.90, k2 drops below 3.50: still no arm", "");
+        expect_int("  still not armed", ad.armed, 0);
+        sample(3.90f, 3.50f);
+        expect_log("both reach their own backplates: arms silently", "Z-");
+        expect_int("  armed", ad.armed, 1);
+
+        /* 2. Armed rocking switches each key at its own backplate. */
+        sample(3.85f, 3.55f);
+        expect_log("k1 leaves 3.90 while k2 stays past 3.50: note", "X- Z+");
+        sample(3.90f, 3.55f);
+        expect_log("k1 returns to 3.90: note", "Z- X+");
+        sample(3.90f, 3.50f);
+        expect_log("k2 stays on 3.50 (below k1's 3.90): no note", "");
+        sample(3.90f, 3.45f);
+        expect_log("k2 leaves 3.50: note", "X- Z+");
+        sample(3.90f, 3.50f);
+        expect_log("k2 returns to 3.50: note", "Z- X+");
+
+        /* 3. Disarming waits until BOTH leave their respective backplates. */
+        sample(3.80f, 3.55f);
+        expect_log("k1 leaves 3.90, k2 still on 3.50: note, stays armed",
+                   "X- Z+");
+        expect_int("  still armed", ad.armed, 1);
+        sample(3.80f, 3.45f);
+        expect_log("k2 leaves 3.50 too: disarms, release only", "Z-");
+        expect_int("  disarmed", ad.armed, 0);
+        expect_int("  nothing held", held_out[0] + held_out[1], 0);
+
+        /* 4. Independent bottom-out re-press uses each key's own backplate.
+         * Both keys are parked from the disarm above (k1=3.80, k2=3.45) with
+         * rt_press_mm=0.50, so a small downward move only re-presses when it
+         * reaches that key's backplate. */
+        sample(3.88f, 3.45f);
+        expect_log("k1 at 3.88 (past k2's 3.50, short of 3.90): silent", "");
+        sample(3.90f, 3.45f);
+        expect_log("k1 reaches 3.90: bottom-out re-press", "Z+");
+        sample(3.90f, 3.50f);
+        expect_log("k2 reaches 3.50: bottom-out re-press and arms", "Z- X+");
+        expect_int("  armed again", ad.armed, 1);
+
+        /* 5. Conditional actuation checks whether the OTHER key is on its own
+         * backplate. */
+        cfg.analog.actuation_mm             = 0.20f;
+        cfg.analog.conditional_actuation_mm = 2.00f;
+        analog_config_resolve(&cfg.analog);
+
+        fresh();
+        sample(3.70f, 0.00f);
+        expect_log("k1 at 3.70 (short of 3.90)", "Z+");
+        sample(3.70f, 0.50f);
+        expect_log("k2 actuates shallow while k1 is off its backplate", "X+");
+
+        fresh();
+        sample(0.00f, 3.55f);
+        expect_log("k2 planted on its 3.50 backplate", "X+");
+        sample(0.50f, 3.55f);
+        expect_log("k1 past actuation_mm held back by k2 on backplate", "");
+        sample(2.00f, 3.55f);
+        expect_log("k1 crosses conditional_actuation_mm", "Z+");
+        sample(3.90f, 3.55f);
+        expect_log("k1 reaches 3.90: arms, k2 releases", "X-");
+        expect_int("  armed", ad.armed, 1);
 
         cfg.analog = saved_analog;
     }

@@ -31,17 +31,18 @@ the daemon's own code. Keep it that way: logic the tools need belongs in
 `evtrill.c`, called by both (`analog_report` is the per-report path both
 tools and `analog_drain` share).
 
-- **`machinetest`** — assertions, cases A–V. Each case prints its letter and
+- **`machinetest`** — assertions, cases A–X. Each case prints its letter and
   what it pins; read the case before changing the behaviour it names. It logs
   what the virtual keyboard receives, by key name (`Z- X+`), after the kernel's
   no-change filter. Case M drives `analog_drain` from encoded HID reports over
   a pipe, the only coverage of the read/decode path; case V is the config
   parser, asserting each refusal on the message it logs.
 - **`replay TRACE.csv`** — runs a `-T` trace through the analog front-end and
-  reports latch arms, notes, stroke depths and a `backplate_mm` sweep. `-e
-  FILE` writes the session as `us,event,value` rows: every key transition the
-  virtual keyboard received, plus `armed,1`/`armed,0` rows for the latch.
-  `-a deadline|report` picks the arm rule (see Traces).
+  reports latch arms, notes, stroke depths and a `backplate_mm` sweep (a 1D
+  table when symmetric, or a 2D `k1` × `k2` grid when `backplate_mm` sets
+  separate values). `-e FILE` writes the session as `us,event,value` rows:
+  every key transition the virtual keyboard received, plus `armed,1`/`armed,0`
+  rows for the latch. `-a deadline|report` picks the arm rule (see Traces).
 - **The corpus**, `tests/*.csv`, named `<gesture>_<name>_<N>strokes_<M>notes`:
   `replay` must print M notes. `alttap_*` must arm the latch zero times;
   `rock_*` arm it and emit more notes than strokes. They are valid only under
@@ -85,8 +86,10 @@ mode?, hid?: [a, b]}`), `analog`, `uinput`. `pairs_check` refuses a key in two
 pairs, a pair whose keys are the same, and one `hid` override in two pairs;
 `analog_dev_open` repeats the usage check once keymap-derived usages exist.
 `analog_config_check` refuses thresholds that combine into a broken machine:
-`backplate_mm` must be positive and below travel, and `actuation_mm` must sit
-above the backplate so every key that reaches the backplate actuated first.
+`backplate_mm` (a scalar or `[k1, k2]`) must be positive and below travel for
+both keys, and `actuation_mm` (and `conditional_actuation_mm`, when set) must
+sit above both keys' backplates so neither key can reach its backplate without
+actuating first.
 
 ## Traces
 
@@ -105,7 +108,9 @@ formats:
   `rec_keys` (`tools/replay.c`), after `REC_REQUIRED`, so older traces that lack
   it still count as complete and replay it at its default. A renamed field
   keeps its old name as the `rec_keys` alias (`backplate_mm` reads
-  `rapid_trigger.bottom_out_mm`).
+  `rapid_trigger.bottom_out_mm`). Asymmetric `backplate_mm: [k1, k2]` keeps
+  scalar `backplate_mm` for compatibility and appends optional
+  `backplate_k1_mm` and `backplate_k2_mm`.
 - `# latch_arm=deadline` records the arm rule. A trace without it replays
   under the rule that daemon ran: a debounced plant arms on the next report,
   not on the clock (`arm_on_report`, set only by `replay`). If the rule changes

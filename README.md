@@ -144,8 +144,9 @@ the backplate.
 `evtrill -A` prints each key's live depth and the peak of each stroke. It
 grabs nothing, so it runs alongside the service. It reads the board's hidraw
 node as you: Wootility's udev rules give you that access, or run it with
-`sudo`. Set `backplate_mm` so the
-backplate starts just above where your fingers rest when rocking.
+`sudo`. Set `backplate_mm` so the backplate starts just above where your
+fingers rest when rocking. If one finger consistently rocks shallower than
+the other, `backplate_mm` accepts a two-element list `[k1, k2]`.
 
 Then check it against your own alt-tapping: record a stream with
 `evtrill -T > alttap.csv` (play, then Ctrl-C) and replay it with the `replay`
@@ -157,8 +158,9 @@ tool from the build directory:
 
 It should report the latch armed **0 times**. If it arms, `backplate_mm` is
 too wide for how hard you bottom out; the sweep at the end of the report shows
-how the count moves with it. If 2Bs (both keys struck together on purpose)
-arm it, raise `latch_debounce_ms`.
+how the count moves with it (as a 2D `k1` × `k2` grid when the two values
+differ). If 2Bs (both keys struck together on purpose) arm it, raise
+`latch_debounce_ms`.
 
 `-A` also shows each key's HID usage id. evtrill reads these from the
 keyboard's own keymap, but a pair's `hid:` pins them if a key comes out wrong.

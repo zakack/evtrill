@@ -90,12 +90,12 @@ typedef struct {
 static const struct {
     const char *key; size_t off; int is_int; const char *alias;
 } rec_keys[] = {
-    { "travel_mm",                   offsetof(analog_config_t, travel_mm),     0, NULL },
-    { "actuation_mm",                offsetof(analog_config_t, actuation_mm),  0, NULL },
-    { "rapid_trigger.enabled",       offsetof(analog_config_t, rt_enabled),    1, NULL },
-    { "rapid_trigger.press_mm",      offsetof(analog_config_t, rt_press_mm),   0, NULL },
-    { "rapid_trigger.release_mm",    offsetof(analog_config_t, rt_release_mm), 0, NULL },
-    { "backplate_mm",                offsetof(analog_config_t, backplate_mm),  0,
+    { "travel_mm",                   offsetof(analog_config_t, travel_mm),        0, NULL },
+    { "actuation_mm",                offsetof(analog_config_t, actuation_mm),     0, NULL },
+    { "rapid_trigger.enabled",       offsetof(analog_config_t, rt_enabled),       1, NULL },
+    { "rapid_trigger.press_mm",      offsetof(analog_config_t, rt_press_mm),      0, NULL },
+    { "rapid_trigger.release_mm",    offsetof(analog_config_t, rt_release_mm),    0, NULL },
+    { "backplate_mm",                offsetof(analog_config_t, backplate_mm[0]),  0,
       "rapid_trigger.bottom_out_mm" },
     /* Added after the `# analog` line was. Everything below REC_REQUIRED is
      * OPTIONAL: a trace recorded before the field existed played under its
@@ -103,9 +103,21 @@ static const struct {
      * it as one would discard every older trace's recorded thresholds. */
     { "latch_debounce_ms",           offsetof(analog_config_t, latch_debounce_ms), 0, NULL },
     { "conditional_actuation_mm",    offsetof(analog_config_t, conditional_actuation_mm), 0, NULL },
+    { "backplate_k1_mm",             offsetof(analog_config_t, backplate_mm[0]),  0, NULL },
+    { "backplate_k2_mm",             offsetof(analog_config_t, backplate_mm[1]),  0, NULL },
 };
 #define N_REC_KEYS   (sizeof(rec_keys) / sizeof(rec_keys[0]))
 #define REC_REQUIRED ((1 << 6) - 1)
+#define REC_BP       5
+#define REC_BP_K1    8
+#define REC_BP_K2    9
+
+static void format_bp_val(const float bp[2], char *buf, size_t sz) {
+    if (bp[0] == bp[1])
+        snprintf(buf, sz, "%g", (double)bp[0]);
+    else
+        snprintf(buf, sz, "[%g, %g]", (double)bp[0], (double)bp[1]);
+}
 
 /* `# analog k=v k=v ...`. Unknown keys are skipped, so a later -T can
  * record more without breaking this reader. */
@@ -120,6 +132,10 @@ static void trace_parse_analog(char *line, trace_t *tr) {
             if (strcmp(tok, rec_keys[i].key) &&
                 (!rec_keys[i].alias || strcmp(tok, rec_keys[i].alias)))
                 continue;
+            if (i == REC_BP && (tr->rec_seen & (1 << REC_BP_K1))) {
+                tr->rec_seen |= 1 << i;
+                continue;
+            }
             char *field = (char *)&tr->rec + rec_keys[i].off;
             if (rec_keys[i].is_int)
                 *(int *)field = atoi(eq + 1);
@@ -128,6 +144,10 @@ static void trace_parse_analog(char *line, trace_t *tr) {
             tr->rec_seen |= 1 << i;
         }
     }
+    /* Symmetric and pre-asymmetry traces omit backplate_k2_mm; copy k1 so
+     * both keys replay under the recorded scalar backplate_mm. */
+    if ((tr->rec_seen & (1 << REC_BP)) && !(tr->rec_seen & (1 << REC_BP_K2)))
+        tr->rec.backplate_mm[1] = tr->rec.backplate_mm[0];
 }
 
 static int trace_load(const char *path, trace_t *tr) {
@@ -136,7 +156,7 @@ static int trace_load(const char *path, trace_t *tr) {
         fprintf(stderr, "replay: %s: %s\n", path, strerror(errno));
         return -1;
     }
-    char line[256];
+    char line[1024];
     memset(tr, 0, sizeof(*tr));
 
     while (fgets(line, sizeof(line), fp)) {
@@ -462,28 +482,68 @@ static void report_gaps(const trace_t *tr, const oid_config_t *cfg) {
  * cannot arm however hard you press. The number this prints is measured, so
  * it settles that without a guess. */
 static void report_headroom(const trace_t *tr, const oid_config_t *cfg) {
-    float backplate_depth = cfg->analog.travel_mm - cfg->analog.backplate_mm;
-    float best = 0.0f;
+    float bp[2] = {
+        cfg->analog.travel_mm - cfg->analog.backplate_mm[0],
+        cfg->analog.travel_mm - cfg->analog.backplate_mm[1],
+    };
 
-    for (size_t i = 0; i < tr->n; i++) {
-        float lo = tr->f[i].mm[0] < tr->f[i].mm[1]
-                 ? tr->f[i].mm[0] : tr->f[i].mm[1];
-        if (lo > best) best = lo;
+    if (bp[0] == bp[1]) {
+        float best = 0.0f;
+        for (size_t i = 0; i < tr->n; i++) {
+            float lo = tr->f[i].mm[0] < tr->f[i].mm[1]
+                     ? tr->f[i].mm[0] : tr->f[i].mm[1];
+            if (lo > best) best = lo;
+        }
+
+        printf("  deepest both keys ever were together: %.2fmm "
+               "(backplate %.2fmm)\n", (double)best, (double)bp[0]);
+        if (best >= bp[0])
+            return;
+        printf("  the latch was UNREACHABLE in this trace - short by %.2fmm. "
+               "Either\n"
+               "  the keys were never both bottomed in one report, or the board "
+               "reports\n"
+               "  less than full travel. backplate_mm would have to be >= "
+               "%.2fmm to arm\n"
+               "  on this recording.\n",
+               (double)(bp[0] - best),
+               (double)(cfg->analog.travel_mm - best));
+        return;
     }
 
-    printf("  deepest both keys ever were together: %.2fmm "
-           "(backplate %.2fmm)\n", (double)best, (double)backplate_depth);
-    if (best >= backplate_depth)
+    size_t best_i = 0;
+    float  best_m = fminf(tr->f[0].mm[0] - bp[0], tr->f[0].mm[1] - bp[1]);
+    float  best_s = (tr->f[0].mm[0] - bp[0]) + (tr->f[0].mm[1] - bp[1]);
+    for (size_t i = 1; i < tr->n; i++) {
+        float m0 = tr->f[i].mm[0] - bp[0];
+        float m1 = tr->f[i].mm[1] - bp[1];
+        float m  = fminf(m0, m1);
+        float s  = m0 + m1;
+        if (m > best_m || (m == best_m && s > best_s)) {
+            best_m = m;
+            best_s = s;
+            best_i = i;
+        }
+    }
+
+    float d0 = tr->f[best_i].mm[0];
+    float d1 = tr->f[best_i].mm[1];
+    printf("  closest both keys came to a plant: k1 %.2fmm, k2 %.2fmm "
+           "(backplate k1 %.2fmm / k2 %.2fmm)\n",
+           (double)d0, (double)d1, (double)bp[0], (double)bp[1]);
+    if (best_m >= 0.0f)
         return;
+    float need0 = cfg->analog.travel_mm - d0;
+    float need1 = cfg->analog.travel_mm - d1;
+    if (need0 < cfg->analog.backplate_mm[0]) need0 = cfg->analog.backplate_mm[0];
+    if (need1 < cfg->analog.backplate_mm[1]) need1 = cfg->analog.backplate_mm[1];
     printf("  the latch was UNREACHABLE in this trace - short by %.2fmm. "
            "Either\n"
            "  the keys were never both bottomed in one report, or the board "
            "reports\n"
-           "  less than full travel. backplate_mm would have to be >= "
-           "%.2fmm to arm\n"
-           "  on this recording.\n",
-           (double)(backplate_depth - best),
-           (double)(cfg->analog.travel_mm - best));
+           "  less than full travel. backplate_mm would have to be at least\n"
+           "  [%.2f, %.2f]mm to arm on that report.\n",
+           (double)(-best_m), (double)need0, (double)need1);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -529,21 +589,40 @@ static void report_style(const trace_t *tr, const oid_config_t *cfg) {
     unsigned max = 1;
     for (int b = 0; b < NBUCKET; b++) if (bucket[b] > max) max = bucket[b];
 
+    float bp0 = travel - cfg->analog.backplate_mm[0];
+    float bp1 = travel - cfg->analog.backplate_mm[1];
     for (int b = 0; b < NBUCKET; b++) {
         float lo = travel * b / NBUCKET, hi = travel * (b + 1) / NBUCKET;
         int   w  = (int)((double)bucket[b] * 44.0 / max + 0.5);
+        int   in0 = lo <= bp0 && bp0 < hi;
+        int   in1 = lo <= bp1 && bp1 < hi;
+        const char *mark = "";
+        if (bp0 == bp1) {
+            if (in0) mark = "  <- backplate";
+        } else if (in0 && in1) {
+            mark = "  <- backplate (k1, k2)";
+        } else if (in0) {
+            mark = "  <- backplate (k1)";
+        } else if (in1) {
+            mark = "  <- backplate (k2)";
+        }
         printf("  %4.2f-%4.2fmm %5u |%.*s%*s|%s\n",
                (double)lo, (double)hi, bucket[b], w,
                "############################################", 44 - w, "",
-               (lo <= travel - cfg->analog.backplate_mm &&
-                travel - cfg->analog.backplate_mm < hi)
-                   ? "  <- backplate" : "");
+               mark);
     }
-    printf("  mean peak %.2fmm, deepest %.2fmm, backplate at %.2fmm "
-           "(%.0f%% of travel)\n",
-           sum / npress, deepest,
-           (double)(travel - cfg->analog.backplate_mm),
-           (double)(travel - cfg->analog.backplate_mm) / travel * 100.0);
+    if (bp0 == bp1) {
+        printf("  mean peak %.2fmm, deepest %.2fmm, backplate at %.2fmm "
+               "(%.0f%% of travel)\n",
+               sum / npress, deepest, (double)bp0,
+               (double)bp0 / travel * 100.0);
+    } else {
+        printf("  mean peak %.2fmm, deepest %.2fmm, backplate at k1 %.2fmm "
+               "(%.0f%%) / k2 %.2fmm (%.0f%%)\n",
+               sum / npress, deepest, (double)bp0,
+               (double)bp0 / travel * 100.0, (double)bp1,
+               (double)bp1 / travel * 100.0);
+    }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -616,6 +695,20 @@ int main(int argc, char **argv) {
              * is for, but say what differs so the result is not mistaken
              * for how the session played. */
             for (size_t i = 0; i < N_REC_KEYS; i++) {
+                if (i == REC_BP_K1 || i == REC_BP_K2)
+                    continue;
+                if (i == REC_BP) {
+                    if (tr.rec.backplate_mm[0] != cfg.analog.backplate_mm[0] ||
+                        tr.rec.backplate_mm[1] != cfg.analog.backplate_mm[1]) {
+                        char rb[32], cb[32];
+                        format_bp_val(tr.rec.backplate_mm, rb, sizeof(rb));
+                        format_bp_val(cfg.analog.backplate_mm, cb, sizeof(cb));
+                        fprintf(stderr, "replay: note: backplate_mm was %s "
+                                        "when recorded, %s says %s\n",
+                                rb, config_path, cb);
+                    }
+                    continue;
+                }
                 const char *r = (char *)&tr.rec     + rec_keys[i].off;
                 const char *c = (char *)&cfg.analog + rec_keys[i].off;
                 if (rec_keys[i].is_int
@@ -729,22 +822,46 @@ int main(int argc, char **argv) {
     report_style(&tr, &cfg);
 
     if (sweep) {
-        printf("\nlatch arms vs backplate_mm (where the backplate "
-               "starts)\n");
-        float keep = cfg.analog.backplate_mm;
+        float keep[2] = {
+            cfg.analog.backplate_mm[0],
+            cfg.analog.backplate_mm[1],
+        };
         static const float bo[] = { 0.02f, 0.05f, 0.08f, 0.10f, 0.15f,
                                     0.20f, 0.30f, 0.50f, 0.80f };
-        for (size_t i = 0; i < sizeof(bo) / sizeof(bo[0]); i++) {
-            cfg.analog.backplate_mm = bo[i];
-            replay_run(&tr, &cfg, &r);
-            printf("  %4.2fmm  (backplate at %5.2fmm, %4.1f%%)  %5u arms\n",
-                   (double)bo[i],
-                   (double)(cfg.analog.travel_mm - bo[i]),
-                   (double)((cfg.analog.travel_mm - bo[i])
-                            / cfg.analog.travel_mm * 100.0f),
-                   r.arms);
+        size_t nbo = sizeof(bo) / sizeof(bo[0]);
+        if (keep[0] == keep[1]) {
+            printf("\nlatch arms vs backplate_mm (where the backplate "
+                   "starts)\n");
+            for (size_t i = 0; i < nbo; i++) {
+                cfg.analog.backplate_mm[0] = bo[i];
+                cfg.analog.backplate_mm[1] = bo[i];
+                replay_run(&tr, &cfg, &r);
+                printf("  %4.2fmm  (backplate at %5.2fmm, %4.1f%%)  %5u arms\n",
+                       (double)bo[i],
+                       (double)(cfg.analog.travel_mm - bo[i]),
+                       (double)((cfg.analog.travel_mm - bo[i])
+                                / cfg.analog.travel_mm * 100.0f),
+                       r.arms);
+            }
+        } else {
+            printf("\nlatch arms vs backplate_mm (rows: k1, cols: k2)\n");
+            printf("        k2: ");
+            for (size_t j = 0; j < nbo; j++)
+                printf(" %5.2f", (double)bo[j]);
+            putchar('\n');
+            for (size_t i = 0; i < nbo; i++) {
+                printf("  k1=%4.2fmm ", (double)bo[i]);
+                for (size_t j = 0; j < nbo; j++) {
+                    cfg.analog.backplate_mm[0] = bo[i];
+                    cfg.analog.backplate_mm[1] = bo[j];
+                    replay_run(&tr, &cfg, &r);
+                    printf(" %5u", r.arms);
+                }
+                putchar('\n');
+            }
         }
-        cfg.analog.backplate_mm = keep;
+        cfg.analog.backplate_mm[0] = keep[0];
+        cfg.analog.backplate_mm[1] = keep[1];
     }
 
     free(tr.f);

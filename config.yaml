@@ -97,10 +97,12 @@ pairs:
 #                         # the second key from firing too early while planting
 #                         # into a rock.
 #   backplate_mm: 0.2     # where the backplate starts, measured up from full
-#                         # travel: 0.2 on a 4.0mm switch is 95%. Reaching it
-#                         # always presses an independent key, both keys on
-#                         # it arm the latch, and while armed it is the only
-#                         # threshold. Must be > 0. Keep it under ~10% of
+#                         # travel: 0.2 on a 4.0mm switch is 95%. May also be
+#                         # [k1, k2] (e.g. [0.15, 0.30]) when one finger
+#                         # consistently rocks shallower than the other.
+#                         # Reaching it always presses an independent key, both
+#                         # keys on it arm the latch, and while armed it is the
+#                         # only threshold. Must be > 0. Keep it under ~10% of
 #                         # travel, or a firm stroke reaches it and
 #                         # alt-tapping can arm the latch.
 #   latch_debounce_ms: 0  # how long a plant must last before the latch arms.
