@@ -151,6 +151,9 @@ typedef struct {
     char  *device;        /* explicit /dev/hidrawN, NULL == auto-discover */
     float  travel_mm;     /* full key travel, for normalized -> mm */
     float  actuation_mm;  /* press threshold */
+    float  conditional_actuation_mm; /* optional deeper actuation while the
+                                      * pair's other key is live on the
+                                      * backplate (independent only); 0 == off */
     float  release_mm;    /* DERIVED, not configured: actuation_mm scaled by
                            * ANALOG_RELEASE_RATIO. Hysteresis is not a taste
                            * - it only has to be far enough below actuation
@@ -402,6 +405,26 @@ static int analog_config_check(const analog_config_t *a) {
                 (double)a->actuation_mm,
                 (double)(a->travel_mm - a->backplate_mm));
         bad = 1;
+    }
+    if (a->conditional_actuation_mm > 0.0f) {
+        if (a->actuation_mm > 0.0f &&
+            a->conditional_actuation_mm < a->actuation_mm) {
+            LOG_ERR("'analog.conditional_actuation_mm' (%.3f) must be at "
+                    "least actuation_mm (%.3f), or 0 to disable",
+                    (double)a->conditional_actuation_mm,
+                    (double)a->actuation_mm);
+            bad = 1;
+        }
+        if (a->travel_mm > 0.0f && a->backplate_mm > 0.0f &&
+            a->conditional_actuation_mm > a->travel_mm - a->backplate_mm) {
+            LOG_ERR("'analog.conditional_actuation_mm' (%.3f) must not "
+                    "exceed the backplate at %.3fmm (travel_mm - "
+                    "backplate_mm), otherwise a key can reach the backplate "
+                    "without ever actuating",
+                    (double)a->conditional_actuation_mm,
+                    (double)(a->travel_mm - a->backplate_mm));
+            bad = 1;
+        }
     }
     if (a->backplate_mm >= a->travel_mm) {
         LOG_ERR("'analog.backplate_mm' (%.3f) must be less "
@@ -715,8 +738,8 @@ static int load_config(const char *path, oid_config_t *c) {
             goto out;
         }
         static const char *const analog_keys[] = {
-            "device", "travel_mm", "actuation_mm", "backplate_mm",
-            "latch_debounce_ms", "rapid_trigger", NULL
+            "device", "travel_mm", "actuation_mm", "conditional_actuation_mm",
+            "backplate_mm", "latch_debounce_ms", "rapid_trigger", NULL
         };
         if (map_check(&doc, an, "analog", analog_keys) != 0)
             goto out;
@@ -733,6 +756,8 @@ static int load_config(const char *path, oid_config_t *c) {
         static const struct { const char *key; size_t off; } mm[] = {
             { "travel_mm",     offsetof(analog_config_t, travel_mm)     },
             { "actuation_mm",  offsetof(analog_config_t, actuation_mm)  },
+            { "conditional_actuation_mm",
+              offsetof(analog_config_t, conditional_actuation_mm) },
             { "backplate_mm",  offsetof(analog_config_t, backplate_mm)  },
             { "latch_debounce_ms",
               offsetof(analog_config_t, latch_debounce_ms) },
@@ -1259,7 +1284,8 @@ typedef struct {
  * early and rules 2/3 are mutually exclusive, so no path emits two. The
  * array is kept at two so callers need not change if that ever does. */
 static int analog_key_feed(analog_state_t *st, int idx, float depth_mm,
-                           const analog_config_t *cfg, int armed, int *out) {
+                           const analog_config_t *cfg, float act_mm,
+                           int armed, int *out) {
     analog_key_t *self = &st->key[idx];
     int           n    = 0;
 
@@ -1338,7 +1364,7 @@ static int analog_key_feed(analog_state_t *st, int idx, float depth_mm,
              * linear. */
             if (depth_mm < self->rt_extreme) {
                 self->rt_extreme = depth_mm;
-            } else if (depth_mm >= cfg->actuation_mm &&
+            } else if (depth_mm >= act_mm &&
                        (bottomed ||
                         (press > 0.0f &&
                          depth_mm - self->rt_extreme >= press))) {
@@ -1347,7 +1373,7 @@ static int analog_key_feed(analog_state_t *st, int idx, float depth_mm,
                 self->rt_extreme = depth_mm;
             }
         }
-    } else if (!self->live && depth_mm >= cfg->actuation_mm) {
+    } else if (!self->live && depth_mm >= act_mm) {
         /* 3. Fresh actuation. */
         self->live       = 1;
         self->rt_extreme = depth_mm;
@@ -1616,13 +1642,25 @@ static analog_dev_t *analog_dev_open(const oid_config_t *cfg,
         LOG_INFO("  %sk1 -> hid 0x%02x, k2 -> hid 0x%02x",
                  pair_tag(cfg, ad->pair[i].idx),
                  ad->pair[i].usage[0], ad->pair[i].usage[1]);
-    LOG_INFO("Analog thresholds: actuation %.2fmm, release %.2fmm "
-             "(derived), backplate at %.2fmm, rapid trigger %s, latch "
-             "debounce %.1fms",
-             (double)cfg->analog.actuation_mm, (double)cfg->analog.release_mm,
-             (double)(cfg->analog.travel_mm - cfg->analog.backplate_mm),
-             cfg->analog.rt_enabled ? "on" : "off",
-             (double)cfg->analog.latch_debounce_ms);
+    if (cfg->analog.conditional_actuation_mm > 0.0f) {
+        LOG_INFO("Analog thresholds: actuation %.2fmm (conditional %.2fmm), "
+                 "release %.2fmm (derived), backplate at %.2fmm, rapid "
+                 "trigger %s, latch debounce %.1fms",
+                 (double)cfg->analog.actuation_mm,
+                 (double)cfg->analog.conditional_actuation_mm,
+                 (double)cfg->analog.release_mm,
+                 (double)(cfg->analog.travel_mm - cfg->analog.backplate_mm),
+                 cfg->analog.rt_enabled ? "on" : "off",
+                 (double)cfg->analog.latch_debounce_ms);
+    } else {
+        LOG_INFO("Analog thresholds: actuation %.2fmm, release %.2fmm "
+                 "(derived), backplate at %.2fmm, rapid trigger %s, latch "
+                 "debounce %.1fms",
+                 (double)cfg->analog.actuation_mm, (double)cfg->analog.release_mm,
+                 (double)(cfg->analog.travel_mm - cfg->analog.backplate_mm),
+                 cfg->analog.rt_enabled ? "on" : "off",
+                 (double)cfg->analog.latch_debounce_ms);
+    }
     LOG_INFO("The latch arms on a plant (both keys on the backplate); "
              "while armed the pair trills, the backplate is the switch and "
              "rapid trigger does not run; it disarms when BOTH keys leave "
@@ -1715,10 +1753,12 @@ static int analog_trace(const oid_config_t *cfg, const char *config_path,
     const analog_config_t *a = &cfg->analog;
     printf("# analog travel_mm=%g actuation_mm=%g rapid_trigger.enabled=%d "
            "rapid_trigger.press_mm=%g rapid_trigger.release_mm=%g "
-           "backplate_mm=%g latch_debounce_ms=%g\n",
+           "backplate_mm=%g latch_debounce_ms=%g "
+           "conditional_actuation_mm=%g\n",
            (double)a->travel_mm, (double)a->actuation_mm, a->rt_enabled,
            (double)a->rt_press_mm, (double)a->rt_release_mm,
-           (double)a->backplate_mm, (double)a->latch_debounce_ms);
+           (double)a->backplate_mm, (double)a->latch_debounce_ms,
+           (double)a->conditional_actuation_mm);
     printf("# latch_arm=deadline\n");
     printf("us,k1_mm,k2_mm\n");
     fflush(stdout);
@@ -2389,10 +2429,23 @@ static void analog_report(analog_pair_t *ad, const oid_config_t *cfg,
      * it. See analog_latch_tick. */
     analog_latch_tick(ad, cfg, t_ns);
 
-    int edges[2][2], ne[2];
-    for (int k = 0; k < 2; k++)
+    /* Snapshot both keys' live state before feeding either, so k1 and k2 are
+     * symmetric on a same-report 2B. Conditional actuation raises the
+     * actuation floor while the pair's other key is live on the backplate
+     * (the shape of a rock plant), clearing as soon as the other key
+     * releases (including via rapid trigger) or leaves the backplate. */
+    float backplate_depth = cfg->analog.travel_mm - cfg->analog.backplate_mm;
+    int   was_live[2]     = { ad->keys.key[0].live, ad->keys.key[1].live };
+    int   edges[2][2], ne[2];
+    for (int k = 0; k < 2; k++) {
+        int   other  = 1 - k;
+        float act_mm = cfg->analog.actuation_mm;
+        if (!ad->armed && cfg->analog.conditional_actuation_mm > 0.0f &&
+            was_live[other] && depth[other] >= backplate_depth)
+            act_mm = cfg->analog.conditional_actuation_mm;
         ne[k] = analog_key_feed(&ad->keys, k, depth[k], &cfg->analog,
-                                ad->armed, edges[k]);
+                                act_mm, ad->armed, edges[k]);
+    }
 
     analog_latch_update(ad, cfg, depth, t_ns);
 

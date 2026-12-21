@@ -117,6 +117,12 @@ _Avoid_: travel (for the current position), position
 The depth at which an independent key goes down.
 _Avoid_: actuation point, press threshold
 
+**Conditional actuation**:
+An optional deeper actuation used for an independent key while the pair's other
+key is live on the backplate, so the second key does not fire too early during
+a plant.
+_Avoid_: conditional deep threshold, overlap actuation
+
 **Rapid trigger**:
 Releasing or re-pressing a key on a reversal of direction by a set
 distance, without it having to cross actuation again.

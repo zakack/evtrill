@@ -89,6 +89,13 @@ pairs:
 #   device: auto          # or an explicit /dev/hidrawN
 #   travel_mm: 4.0        # full key travel (a Wooting 60HE+ is 4.0)
 #   actuation_mm: 1.0     # depth at which an independent key goes down
+#   conditional_actuation_mm: 0
+#                         # optional deeper actuation while the pair's other key
+#                         # is live on the backplate (independent only). 0 turns
+#                         # it off. Must sit between actuation_mm and the
+#                         # backplate. Useful with shallow actuation_mm to keep
+#                         # the second key from firing too early while planting
+#                         # into a rock.
 #   backplate_mm: 0.2     # where the backplate starts, measured up from full
 #                         # travel: 0.2 on a 4.0mm switch is 95%. Reaching it
 #                         # always presses an independent key, both keys on

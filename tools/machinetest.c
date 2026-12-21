@@ -986,6 +986,24 @@ skip_t:
             { "a pair entry without keys is refused",
               "pairs:\n  - {mode: last}\n", 0, 0,
               "'pairs[0].keys' is required" },
+            { "conditional_actuation_mm between actuation and backplate is accepted",
+              "pairs:\n  - {keys: [KEY_F, KEY_J], mode: analog}\n"
+              "analog: {actuation_mm: 0.2, conditional_actuation_mm: 2.0, "
+              "backplate_mm: 0.5}\n", 1, 1, NULL },
+            { "conditional_actuation_mm equal to backplate is accepted",
+              "pairs:\n  - {keys: [KEY_F, KEY_J], mode: analog}\n"
+              "analog: {travel_mm: 4.0, actuation_mm: 0.2, "
+              "conditional_actuation_mm: 3.25, backplate_mm: 0.75}\n",
+              1, 1, NULL },
+            { "conditional_actuation_mm shallower than actuation_mm is refused",
+              "pairs:\n  - {keys: [KEY_F, KEY_J], mode: analog}\n"
+              "analog: {actuation_mm: 1.0, conditional_actuation_mm: 0.5}\n",
+              0, 0, "must be at least actuation_mm" },
+            { "conditional_actuation_mm deeper than backplate is refused",
+              "pairs:\n  - {keys: [KEY_F, KEY_J], mode: analog}\n"
+              "analog: {travel_mm: 4.0, actuation_mm: 0.2, "
+              "conditional_actuation_mm: 3.5, backplate_mm: 0.75}\n",
+              0, 0, "must not exceed the backplate" },
         };
         #undef PAIR_FJ
         char path[] = "/tmp/machinetest-XXXXXX";
@@ -1040,6 +1058,88 @@ skip_t:
         }
         if (tfd >= 0) { close(tfd); unlink(path); }
         if (efd >= 0) { close(efd); unlink(errp); }
+    }
+
+    puts("W. conditional actuation: deeper actuation while the other key is live on the backplate");
+    {
+        analog_config_t saved_analog = cfg.analog;
+        cfg.analog.travel_mm                = 4.00f;
+        cfg.analog.actuation_mm             = 0.20f;
+        cfg.analog.conditional_actuation_mm = 2.00f;
+        cfg.analog.backplate_mm             = 0.75f; /* backplate at 3.25mm */
+        cfg.analog.latch_debounce_ms        = 0.0f;
+        cfg.analog.rt_enabled               = 1;
+        cfg.analog.rt_press_mm              = 0.05f;
+        cfg.analog.rt_release_mm            = 0.35f;
+        analog_config_resolve(&cfg.analog);
+
+        /* 1. Mid-travel overlap: k1 is live but not on the backplate, so k2
+         * still uses shallow actuation. */
+        fresh();
+        sample(1.50f, 0.00f);
+        expect_log("k1 actuates mid-travel", "Z+");
+        sample(1.50f, 0.50f);
+        expect_log("k2 actuates shallow while k1 is off the backplate", "X+");
+        expect_int("  both down, not armed", ad.armed, 0);
+
+        /* 2. Same-report 2B: pre-report live snapshot keeps k1/k2 symmetric. */
+        fresh();
+        sample(3.50f, 0.50f);
+        expect_log("same-report 2B: both actuate shallow", "Z+ X+");
+
+        /* 3. Plant into a rock: k1 live on the backplate holds k2 until
+         * conditional_actuation_mm, then planting arms cleanly. */
+        fresh();
+        sample(4.00f, 0.00f);
+        expect_log("k1 planted on backplate", "Z+");
+        sample(4.00f, 0.50f);
+        expect_log("k2 past actuation_mm does not fire yet", "");
+        sample(4.00f, 1.90f);
+        expect_log("k2 just below conditional_actuation_mm still silent", "");
+        sample(4.00f, 2.00f);
+        expect_log("k2 crosses conditional_actuation_mm", "X+");
+        sample(4.00f, 3.25f);
+        expect_log("k2 reaches backplate: latch arms, k1 releases", "Z-");
+        expect_int("  armed", ad.armed, 1);
+
+        /* 4. Rapid-trigger release clears conditional actuation before k1
+         * leaves the backplate (backplate 3.25mm < rt release at 3.65mm). */
+        fresh();
+        sample(4.00f, 0.00f);
+        expect_log("k1 bottoms", "Z+");
+        sample(3.60f, 0.00f);
+        expect_log("k1 rapid-trigger releases while still on backplate", "Z-");
+        sample(3.50f, 0.50f);
+        expect_log("k2 actuates shallow once k1 is no longer live", "X+");
+
+        /* 5. Conditional actuation right at the backplate with 0 debounce:
+         * k2 actuates and arms on the same report without losing note 2. */
+        cfg.analog.conditional_actuation_mm = 3.25f;
+        fresh();
+        sample(4.00f, 0.00f);
+        expect_log("k1 planted (cond == backplate)", "Z+");
+        sample(4.00f, 3.00f);
+        expect_log("k2 below backplate silent", "");
+        sample(4.00f, 3.25f);
+        expect_log("k2 hits backplate: arms and fires note 2", "Z- X+");
+        expect_int("  armed", ad.armed, 1);
+
+        /* 6. Rule 2 (rapid-trigger re-press after disarm parking) also honors
+         * conditional_actuation_mm. */
+        cfg.analog.conditional_actuation_mm = 2.00f;
+        sample(2.00f, 2.00f);
+        expect_log("disarm off backplate parks both keys in rule 2", "X-");
+        expect_int("  disarmed", ad.armed, 0);
+        sample(1.00f, 1.00f);
+        expect_log("both descend to trough while parked", "");
+        sample(4.00f, 1.00f);
+        expect_log("k1 re-presses onto backplate", "Z+");
+        sample(4.00f, 1.50f);
+        expect_log("k2 reversal past press_mm below cond stays silent", "");
+        sample(4.00f, 2.00f);
+        expect_log("k2 reversal reaching cond fires", "X+");
+
+        cfg.analog = saved_analog;
     }
 
     printf("\n%s\n", fails ? "FAILURES ABOVE" : "all assertions passed");

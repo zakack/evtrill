@@ -102,6 +102,7 @@ static const struct {
      * default, so absence is a known value rather than a gap, and treating
      * it as one would discard every older trace's recorded thresholds. */
     { "latch_debounce_ms",           offsetof(analog_config_t, latch_debounce_ms), 0, NULL },
+    { "conditional_actuation_mm",    offsetof(analog_config_t, conditional_actuation_mm), 0, NULL },
 };
 #define N_REC_KEYS   (sizeof(rec_keys) / sizeof(rec_keys[0]))
 #define REC_REQUIRED ((1 << 6) - 1)
