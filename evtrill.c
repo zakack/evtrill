@@ -3530,8 +3530,11 @@ static int analog_calibrate(const oid_config_t *cfg, const char *config_path,
 
     g_log_quiet = 1;            /* the thresholds are noise here */
     analog_dev_t *ad = analog_dev_open(cfg, input_dir, idx, 0);
-    if (!ad)
+    if (!ad) {
+        LOG_ERR("calibration needs an analog keyboard, and none could be "
+                "opened");
         return EXIT_FAILURE;
+    }
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
