@@ -57,6 +57,7 @@ target_link_directories(evtrill PRIVATE
 target_link_libraries(evtrill PRIVATE
     ${LIBEVDEV_LIBRARIES}
     ${LIBYAML_LIBRARIES}
+    m
 )
 
 # Developer tools. Not installed, but deliberately part of the default build:

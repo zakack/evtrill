@@ -185,6 +185,70 @@ static void dtap(int k) {
 }
 
 
+/* ---------------------------------------------------------------------- *
+ * Calibration (case Y): a synthetic rock whose notes are even at exactly
+ * one backplate_mm, fed to the guided takes report by report.
+ * ---------------------------------------------------------------------- */
+
+typedef struct {
+    float  even[2];         /* the backplate_mm it is even at */
+    double ms_per_mm;       /* how slowly a finger lifts and lands */
+    double jitter_ms;       /* wobble */
+    int    late_k2;         /* ms added to every k2 landing */
+    int    cycles;
+    float  rest;            /* depth of a resting finger, where a lift ends */
+    float  shy_mm;          /* how far short of full travel a plant stops */
+} rock_t;
+
+static double rock_clock_ms;
+
+/* One key's depth at `ms`, lifting at up[] and landing at dn[]. */
+static float rock_depth(const rock_t *r, int k, double ms, const double *up,
+                        const double *dn, int n) {
+    float d = 4.0f - r->shy_mm;
+    for (int i = 0; i < n; i++) {
+        double lift = (ms - up[i]) / r->ms_per_mm + (double)r->even[k];
+        double land = (dn[i] - ms) / r->ms_per_mm + (double)r->even[k];
+        double off  = lift < land ? lift : land;
+        if (off > 0 && 4.0f - (float)off < d)
+            d = 4.0f - (float)off;
+    }
+    return d < r->rest ? r->rest : d;
+}
+
+/* Plant, rock at 400ms a cycle, lift off. Returns calib_feed's verdict. */
+static int rock_take(calib_t *c, const rock_t *r) {
+    double up[2][64], dn[2][64], t = 200;
+    unsigned seed = 1;
+    for (int i = 0; i < r->cycles * 4; i++, t += 100) {
+        seed = seed * 1103515245u + 12345u;
+        double at = t + r->jitter_ms * (((seed >> 16) % 201) / 100.0 - 1.0);
+        int    k  = i % 4 / 2;
+        if (i % 2) dn[k][i / 4] = at + (k ? r->late_k2 : 0);
+        else       up[k][i / 4] = at;
+    }
+    int n = r->cycles;
+    for (int k = 0; k < 2; k++) {       /* the lift-off */
+        up[k][n] = t + 20 * k;
+        dn[k][n] = 1e9;
+    }
+    int done = 0;
+    for (double ms = 0; ms < t + 300 && !done; ms++) {
+        float mm[2];
+        for (int k = 0; k < 2; k++)
+            mm[k] = rock_depth(r, k, ms, up[k], dn[k], n + 1);
+        done = calib_feed(c, mm, (uint64_t)((rock_clock_ms + ms) * 1e6));
+    }
+    rock_clock_ms += t + 1000;
+    return done;
+}
+
+static void expect_near(const char *what, float got, float want, float tol) {
+    int ok = fabsf(got - want) <= tol;
+    printf("  %s %-48s %.2f\n", ok ? "ok  " : "FAIL", what, (double)got);
+    fails += !ok;
+}
+
 int main(void) {
     g_log_quiet = 1;   /* the assertions are the output; not the latch log */
     memset(&cfg, 0, sizeof cfg);
@@ -1265,6 +1329,92 @@ skip_t:
         sample(3.90f, 3.55f);
         expect_log("k1 reaches 3.90: arms, k2 releases", "X-");
         expect_int("  armed", ad.armed, 1);
+
+        cfg.analog = saved_analog;
+    }
+
+    puts("Y. calibration: guided takes to an even backplate_mm");
+    {
+        analog_config_t saved_analog = cfg.analog;
+        cfg.analog.travel_mm                = 4.00f;
+        cfg.analog.actuation_mm             = 0.20f;
+        cfg.analog.conditional_actuation_mm = 0.00f;
+        cfg.analog.latch_debounce_ms        = 30.0f;
+        analog_config_resolve(&cfg.analog);
+        float   *bp = cfg.analog.backplate_mm;
+        calib_t  c;
+        rock_t   r = { { 0.30f, 0.80f }, 12, 6, 0, 20, 0, 0 };
+
+        /* 1. An uneven setting: three agreeing takes find the even one. */
+        bp[0] = bp[1] = 0.10f;
+        calib_init(&c, &cfg, 0);
+        expect_int("one take is not enough", rock_take(&c, &r), 0);
+        expect_int("nor two", rock_take(&c, &r), 0);
+        expect_int("three that agree are", rock_take(&c, &r), 1);
+        expect_int("  they agree", c.res.agree, 1);
+        expect_int("  recommended as evener", c.res.verdict, ROCK_EVENER);
+        expect_near("  k1 near 0.30", c.res.mm[0], 0.30f, 0.15f);
+        expect_near("  k2 near 0.80", c.res.mm[1], 0.80f, 0.15f);
+        calib_free(&c);
+
+        /* 2. Already there: nothing to change. */
+        bp[0] = 0.25f; bp[1] = 0.75f;
+        calib_init(&c, &cfg, 0);
+        for (int i = 0; i < 3; i++) rock_take(&c, &r);
+        expect_int("an even, small setting is kept", c.res.verdict, ROCK_KEEP);
+        expect_near("  k1 unchanged", c.res.mm[0], 0.25f, 0);
+        calib_free(&c);
+
+        /* 3. Same rhythm on smaller backplates: worth changing for the feel.
+         * Fast fingers make the width matter little to the rhythm. */
+        rock_t quick = { { 0.30f, 0.30f }, 0.2, 6, 0, 20, 0, 0 };
+        bp[0] = 1.43f; bp[1] = 0.67f;
+        calib_init(&c, &cfg, 0);
+        for (int i = 0; i < 3; i++) rock_take(&c, &quick);
+        expect_int("a wide setting shrinks when the rhythm holds",
+                   c.res.verdict, ROCK_SMALLER);
+        expect_int("  neither key got wider",
+                   c.res.mm[0] <= bp[0] && c.res.mm[1] <= bp[1], 1);
+        calib_free(&c);
+
+        /* 4. What does not count as a take. */
+        bp[0] = bp[1] = 0.10f;
+        calib_init(&c, &cfg, 0);
+        rock_t shorty = r, wobbly = r, odd = r, resting = r;
+        shorty.cycles     = 5;
+        wobbly.jitter_ms  = 30;
+        odd.late_k2       = 25;
+        resting.rest      = 0.50f;
+        rock_take(&c, &shorty);
+        expect_int("a short rock is not a take", c.n_takes, 0);
+        rock_take(&c, &wobbly);
+        expect_int("a wobbly one is", c.n_takes, 1);
+        expect_int("  but is not solved from", c.res.n_good, 0);
+        rock_take(&c, &resting);
+        expect_int("fingers left resting on the keys still end it",
+                   c.res.n_good, 1);
+        rock_take(&c, &odd);
+        expect_int("two that agree and one that strays: not done",
+                   rock_take(&c, &r), 0);
+        expect_int("  not agreed", c.res.agree, 0);
+        expect_int("a third that agrees outvotes the stray",
+                   rock_take(&c, &r), 1);
+        expect_int("  which is left out", c.res.n_good - c.res.n_used, 1);
+        expect_near("  k2 near 0.80", c.res.mm[1], 0.80f, 0.15f);
+        calib_free(&c);
+
+        /* 5. A backplate the player does not reach loses the strokes. */
+        rock_t shy = r;
+        shy.shy_mm = 0.10f;
+        bp[0] = bp[1] = 0.05f;
+        calib_init(&c, &cfg, 0);
+        for (int i = 0; i < 3; i++) rock_take(&c, &shy);
+        expect_int("a backplate out of reach is found out", c.res.verdict,
+                   ROCK_STROKES);
+        expect_int("  and the answer is in reach",
+                   c.res.mm[0] >= 0.10f && c.res.mm[1] >= 0.10f, 1);
+        calib_free(&c);
+        expect_int("nothing leaked to the virtual keyboard", g_no_output, 0);
 
         cfg.analog = saved_analog;
     }

@@ -1,22 +1,12 @@
 /*
- * trace.h - load a `-T` trace and run it through the real analog state
- * machine. Shared by replay and rocksolve.
+ * trace.h - load a `-T` trace, for the tools that read them.
  *
- * This includes evtrill.c directly and stubs only the uinput writes, so
- * every decision is made by the same code the daemon runs. Include it first:
- * evtrill.c needs _GNU_SOURCE ahead of any system header.
+ * Brings in evtrill.c itself, so what the tools run is the daemon's own code.
+ * A tool that wants the virtual keyboard's output stubs
+ * libevdev_uinput_write_event before including this.
  */
 #ifndef EVTRILL_TOOLS_TRACE_H
 #define EVTRILL_TOOLS_TRACE_H
-
-#define _GNU_SOURCE
-#include <math.h>
-
-#include <libevdev/libevdev.h>
-#include <libevdev/libevdev-uinput.h>
-
-static void replay_emit(unsigned type, unsigned code, int value);
-#define libevdev_uinput_write_event(d, t, c, v) replay_emit((t), (c), (v))
 
 #define main evtrill_main
 #include "evtrill.c"
@@ -169,169 +159,6 @@ static void trace_apply_recorded(const trace_t *tr, oid_config_t *cfg) {
                (const char *)&tr->rec + rec_keys[i].off,
                rec_keys[i].is_int ? sizeof(int) : sizeof(float));
     analog_config_resolve(&cfg->analog);
-}
-
-/* ------------------------------------------------------------------------ */
-/* one pass over the trace, through the daemon's own functions               */
-/* ------------------------------------------------------------------------ */
-
-typedef struct {
-    unsigned  arms;
-    unsigned  notes;            /* key-downs the kernel passes on */
-    unsigned  dropped;          /* no-change writes the kernel swallows */
-    long long first_arm_us;
-} run_t;
-
-static run_t      g_run;
-static int        g_verbose;
-static long long  g_now_us;
-/* Judge the debounce on reports alone, as a daemon with no timer did. Set
- * once in main() and copied onto every pass's device, the sweep's included. */
-static int        g_arm_on_report;
-
-/* -e: the event stream. NULL when not asked for, and during the sweep, whose
- * passes are hypotheticals rather than the session. */
-static FILE               *g_events;
-static const analog_pair_t *g_ad;         /* the pass in progress */
-static int                 g_logged_armed;
-static long long           g_origin_us;   /* the trace's first report */
-
-/* Log the latch if it moved since the last row. analog_latch_set flips
- * `armed` BEFORE it writes the reconciling releases, so calling this ahead of
- * each write puts the latch row first - the releases are its consequence and
- * read that way. It runs again after every report for a flip that wrote
- * nothing. Hooked here rather than in evtrill.c: the field is the truth,
- * and the daemon needs no knowledge of this tool. */
-static void events_latch_sync(void) {
-    if (!g_events || !g_ad || g_ad->armed == g_logged_armed)
-        return;
-    g_logged_armed = g_ad->armed;
-    fprintf(g_events, "%lld,armed,%d\n", g_now_us - g_origin_us,
-            g_logged_armed);
-}
-
-/* Called for every note, after the kernel's filter. NULL when not asked for.
- * The hook reads the time from g_now_us and the pair from g_ad, whose machine
- * already holds the edge that made the note. */
-static void (*g_on_note)(void);
-
-/* The virtual keyboard as the REST OF THE SYSTEM sees it, not as the daemon
- * writes it.
- *
- * A write to /dev/uinput is not an event. It goes through the kernel's
- * input_handle_event(), which for EV_KEY drops any 0/1 whose value already
- * matches the key's current state - only autorepeat (2) bypasses that. The
- * daemon leans on this on purpose: machine_apply's S_RELEASE/S_PRESS arm writes
- * an up/down pair unconditionally, and analog_machine_edge documents that when
- * the dipping key is the one whose note stepped aside as the latch armed,
- * BOTH halves land on keys already in that state and the kernel eats them.
- * That is called out there as "the common case, not a corner" - it is every
- * lift out of a rock on one side.
- *
- * Counting raw writes therefore over-reports notes against what a reader of
- * the virtual keyboard actually receives, and it over-reports them precisely in
- * the gesture this branch exists for. So mirror the filter here: replay is
- * only worth anything if its number is the number you could have measured off
- * the device. */
-static unsigned char g_vkey[KEY_MAX + 1];
-
-static void replay_emit(unsigned type, unsigned code, int value) {
-    if (type != EV_KEY || code > KEY_MAX)
-        return;
-    events_latch_sync();
-    if (value == 2)                     /* autorepeat bypasses the state test */
-        return;
-    if (!!g_vkey[code] == !!value) {    /* no change: the kernel drops it */
-        g_run.dropped++;
-        return;
-    }
-    g_vkey[code] = value ? 1 : 0;
-    if (value) {
-        g_run.notes++;
-        if (g_on_note)
-            g_on_note();
-    }
-    /* After the filter, so the stream is what the device delivered. */
-    if (g_events) {
-        const char *nm = libevdev_event_code_get_name(EV_KEY, code);
-        if (nm)
-            fprintf(g_events, "%lld,%s,%d\n", g_now_us - g_origin_us, nm,
-                    value ? 1 : 0);
-        else
-            fprintf(g_events, "%lld,%u,%d\n", g_now_us - g_origin_us, code,
-                    value ? 1 : 0);
-    }
-}
-
-static void replay_run(const trace_t *tr, const oid_config_t *cfg,
-                       run_t *out) {
-    /* One pair - the one -T records - since a trace is two keys wide. */
-    analog_pair_t ad;
-    memset(&ad, 0, sizeof(ad));
-    ad.idx           = cfg_trace_pair(cfg);
-    ad.arm_on_report = g_arm_on_report;
-    memset(&g_run, 0, sizeof(g_run));
-    memset(g_vkey, 0, sizeof(g_vkey));   /* the sweep re-runs this pass */
-    g_run.first_arm_us = -1;
-    g_log_quiet = 1;                     /* -v lists the latches instead */
-    g_ad          = &ad;
-    g_logged_armed = 0;
-    g_origin_us   = tr->f[0].us;
-
-    for (size_t i = 0; i < tr->n; i++) {
-        int   was = ad.armed;
-
-        /* The daemon's latch-debounce timer. The board reports on change, so
-         * a still plant leaves a gap in the trace and the daemon arms from a
-         * timerfd inside it; fire it at its deadline here so the arm lands
-         * at the same time it would live. analog_report would arm anyway
-         * when the next report arrives, but stamped late. Under
-         * `arm_on_report` there is never a deadline and this is skipped:
-         * that daemon had no timer to fire. */
-        uint64_t dl;
-        if (analog_latch_deadline(&ad, cfg, &dl) &&
-            dl <= (uint64_t)tr->f[i].us * 1000ull) {
-            g_now_us = (long long)(dl / 1000ull);
-            analog_latch_tick(&ad, cfg, dl);
-            events_latch_sync();
-            if (ad.armed) {
-                long long at = g_now_us - tr->f[0].us;
-                g_run.arms++;
-                if (g_run.first_arm_us < 0)
-                    g_run.first_arm_us = at;
-                if (g_verbose)
-                    printf("  latched at %8.3fs   (debounce timer, no report)\n",
-                           at / 1e6);
-            }
-            was = ad.armed;
-        }
-        g_now_us = tr->f[i].us;
-
-        /* The daemon's own per-report path, not a restatement of it - the
-         * ordering inside analog_report is load-bearing and a copy here
-         * would be free to drift while still passing replay's own checks. */
-        float depth[2] = { tr->f[i].mm[0], tr->f[i].mm[1] };
-        /* The trace's own timestamp, so the placement path sees real
-         * inter-report spacing rather than a synthetic constant. */
-        analog_report(&ad, cfg, depth, (uint64_t)tr->f[i].us * 1000ull);
-        events_latch_sync();
-
-        if (!was && ad.armed) {
-            /* From the first report, not from `us` = 0: an anchored trace
-             * counts `us` from the header's t0, a little before that. */
-            long long at = tr->f[i].us - tr->f[0].us;
-            g_run.arms++;
-            if (g_run.first_arm_us < 0)
-                g_run.first_arm_us = at;
-            if (g_verbose)
-                printf("  latched at %8.3fs   k1=%.2fmm  k2=%.2fmm\n",
-                       at / 1e6, (double)tr->f[i].mm[0],
-                       (double)tr->f[i].mm[1]);
-        }
-    }
-    g_log_quiet = 0;
-    g_ad = NULL;
-    *out = g_run;
 }
 
 #endif

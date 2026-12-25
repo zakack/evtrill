@@ -141,10 +141,34 @@ the backplate.
 
 ### Picking thresholds
 
-`evtrill -A` prints each key's live depth and the peak of each stroke. It
+`evtrill -C` finds `backplate_mm` for you, by making your rock even. Your two
+fingers rarely lift and land alike, so the same number on both keys tends to
+give a lopsided rhythm. Plant both keys, rock for about 8 seconds, lift off,
+and repeat until three takes agree; a metronome helps, at one full rock per
+click. It then prints a line to paste into the config:
+
+```
+take    bpm  cycles  wobble   bias
+   1    158      20    7.5%  18.5%  good
+   2    159      20   34.8%  19.4%  too uneven, skipped
+   3    158      20    9.9%  16.1%  good
+   4    158      20    8.7%  17.0%  good
+
+3 takes agree.
+
+  backplate_mm: [0.25, 0.65]
+```
+
+**Bias** is unevenness that repeats every cycle, which a backplate can fix.
+**Wobble** is the rest, which only practice can. When several settings are as
+even as each other it picks the smallest: the rock feels snappier, and
+alt-tapping is less likely to arm the latch. Play with the result, and run it
+again if you don't like it.
+
+To pick numbers yourself, `evtrill -A` prints each key's live depth and the peak of each stroke. It
 grabs nothing, so it runs alongside the service. It reads the board's hidraw
 node as you: Wootility's udev rules give you that access, or run it with
-`sudo`. Set `backplate_mm` so the backplate starts just above where your
+`sudo`. By hand, set `backplate_mm` so the backplate starts just above where your
 fingers rest when rocking. If one finger consistently rocks shallower than
 the other, `backplate_mm` accepts a two-element list `[k1, k2]`.
 
@@ -182,16 +206,17 @@ keyboard's own keymap, but a pair's `hid:` pins them if a key comes out wrong.
 ## Running by hand
 
 ```
-usage: evtrill [-h] [-A|-T] [-c CONFIG] [-i DIR]
+usage: evtrill [-h] [-A|-C|-T] [-c CONFIG] [-i DIR]
 
     -h          show this help and exit
     -A          analog monitor: print live key travel depth and exit
+    -C          calibrate: rock a few times and get an even backplate_mm
     -T          trace one pair's travel as CSV on stdout until Ctrl-C
     -c CONFIG   path to YAML config
     -i DIR      directory to scan/watch for event devices (default /dev/input)
 ```
 
-`-A` and `-T` grab nothing. To try a config before installing it, stop the
+`-A`, `-C` and `-T` grab nothing. To try a config before installing it, stop the
 service and run `sudo evtrill -c myconfig.yaml`.
 
 ## Fair play
