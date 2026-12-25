@@ -25,8 +25,8 @@ A change to the state machine, the analog front-end or the latch is done when
 filename (below). The build has no warnings at `-Wall -Wextra`; keep it that
 way.
 
-The tools build as part of `all` on purpose. `replay` and `machinetest`
-`#include "evtrill.c"` and stub only `libevdev_uinput_write_event`, so they run
+The tools build as part of `all` on purpose. `replay`, `rocksolve` and
+`machinetest` `#include "evtrill.c"` and stub only `libevdev_uinput_write_event`, so they run
 the daemon's own code. Keep it that way: logic the tools need belongs in
 `evtrill.c`, called by both (`analog_report` is the per-report path both
 tools and `analog_drain` share).
@@ -43,6 +43,12 @@ tools and `analog_drain` share).
   separate values). `-e FILE` writes the session as `us,event,value` rows:
   every key transition the virtual keyboard received, plus `armed,1`/`armed,0`
   rows for the latch. `-a deadline|report` picks the arm rule (see Traces).
+- **`rocksolve TRACE.csv...`** — a prototype: finds the `backplate_mm: [k1, k2]`
+  that makes recorded rocks even. It splits each take's unevenness into bias
+  (repeats every cycle, what a backplate can fix) and wobble (does not), skips
+  takes that wobble too much, and picks the smallest pair whose bias is within
+  measurement error of the best. It only prints. It shares the trace loader
+  and the pass over the state machine with `replay`, in `tools/trace.h`.
 - **The corpus**, `tests/*.csv`, named `<gesture>_<name>_<N>strokes_<M>notes`:
   `replay` must print M notes. `alttap_*` must arm the latch zero times;
   `rock_*` arm it and emit more notes than strokes. They are valid only under
@@ -105,7 +111,7 @@ formats:
   config path. With a complete set and no `-c`, `replay` replays the session
   as played, from `config_init` plus those values; `-c` overrides them and
   notes each difference. A new front-end field goes in both `analog_trace` and
-  `rec_keys` (`tools/replay.c`), after `REC_REQUIRED`, so older traces that lack
+  `rec_keys` (`tools/trace.h`), after `REC_REQUIRED`, so older traces that lack
   it still count as complete and replay it at its default. A renamed field
   keeps its old name as the `rec_keys` alias (`backplate_mm` reads
   `rapid_trigger.bottom_out_mm`). Asymmetric `backplate_mm: [k1, k2]` keeps
