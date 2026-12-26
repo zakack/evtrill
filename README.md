@@ -160,7 +160,9 @@ take    bpm  cycles  wobble   bias
 ```
 
 **Bias** is unevenness that repeats every cycle, which a backplate can fix.
-**Wobble** is the rest, which only practice can. When several settings are as
+**Wobble** is the rest, which only practice can. A take is also skipped when it is
+steady but too lopsided for any backplate, usually because the fingers stay up
+much longer than they stay down. When several settings are as
 even as each other it picks the smallest: the rock feels snappier, and
 alt-tapping is less likely to arm the latch. Play with the result, and run it
 again if you don't like it.

@@ -102,10 +102,10 @@ int main(int argc, char **argv) {
                 ROCK_MIN_CYCLES)
                 continue;
             n++;
-            printf("%4zu  %5.0f  %6d  %5.1f%%  %4.1f%%  %s  %s\n", n,
+            printf("%4zu  %5.0f  %6d  %5.1f%%  %4.1f%%  %s  ", n,
                    60e9 / t[n - 1].cycle_ns, t[n - 1].cycles,
-                   100.0 * t[n - 1].wobble, 100.0 * t[n - 1].bias,
-                   t[n - 1].good ? "good" : "too uneven, skipped", path);
+                   100.0 * t[n - 1].wobble, 100.0 * t[n - 1].bias, path);
+            rock_print_judged(&t[n - 1]);
         }
         if (n == found)
             printf("  --    no rock of %d cycles or more  %s\n",
@@ -131,8 +131,7 @@ int main(int argc, char **argv) {
                      (double)r.mm[1]);
             print_fit(label, &r.will);
         }
-        printf("  On this many cycles, any bias under %.1f%% is as good as "
-               "the best.\n\n", 100.0 * r.limit);
+        putchar('\n');
         rock_print_verdict(&r);
         for (size_t i = 0; i < n; i++)
             if (t[i].good && !t[i].used)

@@ -279,5 +279,10 @@ the discriminator. Case B is the headline assertion.
 - A take ends when both keys are above half travel, not on a full release:
   fingers rest on the keys, and no candidate reaches that far.
 - A candidate must keep every stroke of the take, or it is out.
+- Mean width past `ROCK_FREE_MM` costs (`rock_cost`), the split between the
+  keys does not. Fingers that hover ask for ever wider backplates on both keys;
+  without the cost the answer is the widest pair tried, whatever the split.
+- A take whose bias stays above `ROCK_MAX_BIAS` under every candidate is
+  skipped however steady it is, and the player is told what to change.
 - `-C` makes no sound. The player brings the metronome, and the tempo is read
   from the take.

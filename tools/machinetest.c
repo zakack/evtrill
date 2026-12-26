@@ -195,6 +195,7 @@ typedef struct {
     double ms_per_mm;       /* how slowly a finger lifts and lands */
     double jitter_ms;       /* wobble */
     int    late_k2;         /* ms added to every k2 landing */
+    int    hover_ms;        /* ms added to every landing */
     int    cycles;
     float  rest;            /* depth of a resting finger, where a lift ends */
     float  shy_mm;          /* how far short of full travel a plant stops */
@@ -224,7 +225,7 @@ static int rock_take(calib_t *c, const rock_t *r) {
         seed = seed * 1103515245u + 12345u;
         double at = t + r->jitter_ms * (((seed >> 16) % 201) / 100.0 - 1.0);
         int    k  = i % 4 / 2;
-        if (i % 2) dn[k][i / 4] = at + (k ? r->late_k2 : 0);
+        if (i % 2) dn[k][i / 4] = at + r->hover_ms + (k ? r->late_k2 : 0);
         else       up[k][i / 4] = at;
     }
     int n = r->cycles;
@@ -1343,7 +1344,7 @@ skip_t:
         analog_config_resolve(&cfg.analog);
         float   *bp = cfg.analog.backplate_mm;
         calib_t  c;
-        rock_t   r = { { 0.30f, 0.80f }, 12, 6, 0, 20, 0, 0 };
+        rock_t   r = { { 0.30f, 0.80f }, 12, 6, 0, 0, 20, 0, 0 };
 
         /* 1. An uneven setting: three agreeing takes find the even one. */
         bp[0] = bp[1] = 0.10f;
@@ -1367,7 +1368,7 @@ skip_t:
 
         /* 3. Same rhythm on smaller backplates: worth changing for the feel.
          * Fast fingers make the width matter little to the rhythm. */
-        rock_t quick = { { 0.30f, 0.30f }, 0.2, 6, 0, 20, 0, 0 };
+        rock_t quick = { { 0.30f, 0.30f }, 0.2, 6, 0, 0, 20, 0, 0 };
         bp[0] = 1.43f; bp[1] = 0.67f;
         calib_init(&c, &cfg, 0);
         for (int i = 0; i < 3; i++) rock_take(&c, &quick);
@@ -1403,7 +1404,32 @@ skip_t:
         expect_near("  k2 near 0.80", c.res.mm[1], 0.80f, 0.15f);
         calib_free(&c);
 
-        /* 5. A backplate the player does not reach loses the strokes. */
+        /* 5. Fingers that hover: even only at a pair nobody should play on.
+         * The answer keeps the split between the keys and stays off the
+         * widest pair, instead of stopping at [max, max]. */
+        rock_t hover = { { 1.30f, 1.70f }, 12, 6, 0, 0, 20, 0, 0 };
+        bp[0] = bp[1] = 0.10f;
+        calib_init(&c, &cfg, 0);
+        for (int i = 0; i < 3; i++) rock_take(&c, &hover);
+        expect_int("hovering is not chased to the widest pair", c.res.at_max,
+                   0);
+        expect_int("  the pair stays moderate",
+                   c.res.mm[0] + c.res.mm[1] < 1.8f, 1);
+        expect_near("  the split survives", c.res.mm[1] - c.res.mm[0], 0.40f,
+                    0.20f);
+        calib_free(&c);
+
+        /* 6. Steady, but in close pairs: k1 lands just before k2 lifts and
+         * the other way round. No backplate evens that, so it is no take. */
+        rock_t pairs = r;
+        pairs.hover_ms = 50;
+        calib_init(&c, &cfg, 0);
+        rock_take(&c, &pairs);
+        expect_int("a steady rock no backplate can even is not solved from",
+                   c.n_takes == 1 && c.res.n_good == 0, 1);
+        calib_free(&c);
+
+        /* 7. A backplate the player does not reach loses the strokes. */
         rock_t shy = r;
         shy.shy_mm = 0.10f;
         bp[0] = bp[1] = 0.05f;

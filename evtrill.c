@@ -2892,9 +2892,12 @@ static int run_loop(dev_list_t *devs, const oid_config_t *cfg,
  * were played. The plant and the final lift-off are not part of the rhythm
  * and are left out. */
 #define ROCK_STEP_MM     0.05f  /* between candidates */
-#define ROCK_MAX_MM      1.0f   /* widest candidate, by default */
+#define ROCK_MAX_MM      1.5f   /* widest candidate, by default */
+#define ROCK_FREE_MM     0.5    /* mean width of a pair that costs nothing */
+#define ROCK_WIDTH_COST  0.3    /* bias each mm of mean width past it is worth */
 #define ROCK_MIN_CYCLES  3      /* fewer cannot tell bias from wobble */
 #define ROCK_MAX_WOBBLE  0.12
+#define ROCK_MAX_BIAS    0.12   /* left over under the best candidate */
 #define ROCK_WANT_TAKES  3      /* takes that must agree */
 #define ROCK_AGREE       0.04   /* takes this close always agree */
 #define ROCK_MIN_GAIN    0.01   /* of a gap; less is not worth a change */
@@ -2939,6 +2942,8 @@ typedef struct {
     int                  cycles;
     double               cycle_ns;  /* mean length of a cycle */
     double               wobble, bias;
+    double               left;      /* bias the best candidate leaves */
+    double               up_ms, down_ms;    /* mean gaps as played */
     rock_fit_t           now;       /* under cfg; not ok if cfg loses strokes */
     rock_fit_t          *grid;      /* per candidate */
     int                  good;      /* even enough to solve from */
@@ -2953,7 +2958,7 @@ typedef struct {
     int        verdict;     /* ROCK_KEEP or why to change */
     float      mm[2];       /* the answer */
     int        at_max;      /* ... is the widest candidate on some key */
-    double     limit;       /* a bias this small is as good as the best */
+    double     limit;       /* a cost this small is as good as the best */
     rock_fit_t was, will;
 } rock_result_t;
 
@@ -3111,7 +3116,7 @@ static int rock_take_init(rock_take_t *t, const rock_report_t *rep, size_t n,
     const float *now = cfg->analog.backplate_mm;
     const float  mid[2] = { 0.5f, 0.5f };
 
-    *t = (rock_take_t){ .rep = rep, .n_rep = n, .cfg = cfg };
+    *t = (rock_take_t){ .rep = rep, .n_rep = n, .cfg = cfg, .left = -1 };
     for (int pass = 0; pass < 2; pass++) {
         rock_pass(rep, n, cfg, pass ? mid : now, &v);
         for (size_t i = 0, len; i < v.n; i += len) {
@@ -3132,6 +3137,9 @@ static int rock_take_init(rock_take_t *t, const rock_report_t *rep, size_t n,
             if (cycles >= ROCK_MIN_CYCLES) {
                 t->wobble = rock_wobble(&f);
                 t->bias   = rock_bias(&f);
+                double up = (f.sum[K1_LIFT] + f.sum[K2_LIFT]) / 2 / f.n;
+                t->up_ms   = t->cycle_ns / ROCK_SLOTS / 1e6 * (1 + up);
+                t->down_ms = t->cycle_ns / ROCK_SLOTS / 1e6 * (1 - up);
             }
         }
     }
@@ -3140,7 +3148,6 @@ static int rock_take_init(rock_take_t *t, const rock_report_t *rep, size_t n,
 
     rock_pass(rep, n, cfg, now, &v);
     t->now  = rock_fit(t, &v);
-    t->good = t->wobble <= ROCK_MAX_WOBBLE;
     t->grid = calloc((size_t)side * (size_t)side, sizeof(*t->grid));
     if (!t->grid) {
         LOG_ERR("oom");
@@ -3151,8 +3158,50 @@ static int rock_take_init(rock_take_t *t, const rock_report_t *rep, size_t n,
         rock_cand(g, side, mm);
         rock_pass(rep, n, cfg, mm, &v);
         t->grid[g] = rock_fit(t, &v);
+        if (t->grid[g].ok && (t->left < 0 || rock_bias(&t->grid[g]) < t->left))
+            t->left = rock_bias(&t->grid[g]);
     }
+    t->good = t->wobble <= ROCK_MAX_WOBBLE &&
+              t->left >= 0 && t->left <= ROCK_MAX_BIAS;
     return t->cycles;
+}
+
+/* The end of a take's row, and for a take a backplate cannot help, what the
+ * player could do about it. A steady rock can still be far from even: with
+ * nothing to hear, a finger that hovers makes notes in close pairs. Widening
+ * the backplates only trims that by a few milliseconds, so solving from it
+ * would answer with the widest pair every time and still be uneven. */
+static void rock_print_judged(const rock_take_t *t) {
+    if (t->good)
+        printf("good\n");
+    else if (t->wobble > ROCK_MAX_WOBBLE)
+        printf("too uneven, skipped\n");
+    else if (t->left < 0)
+        printf("no backplate keeps every stroke, skipped\n");
+    else if (t->up_ms > t->down_ms)
+        printf("skipped: up %.0f ms, down %.0f ms\n"
+               "      Those should match. Let both keys rest down longer "
+               "before the next lift.\n", t->up_ms, t->down_ms);
+    else
+        printf("skipped: up %.0f ms, down %.0f ms\n"
+               "      Those should match. Lift a little sooner after each "
+               "landing.\n", t->up_ms, t->down_ms);
+}
+
+/* What the solver minimises: the bias, and past ROCK_FREE_MM the width.
+ *
+ * Two different things make a rock uneven. One finger differing from the other
+ * is what a [k1, k2] split corrects. Both fingers staying up longer than they
+ * stay down is a habit, and more so without hearing the notes; only widening
+ * both keys together answers it, without end. Bias alone followed that habit
+ * to the widest pair there was and lost the split on the way: with both keys
+ * against the limit, every such player got the same two numbers. So the mean
+ * width pays its way, while the split between the keys stays free. */
+static double rock_cost(const rock_fit_t *f, const float mm[2]) {
+    double over = ((double)mm[0] + (double)mm[1]) / 2 - ROCK_FREE_MM;
+    double w    = over > 0 ? over * ROCK_WIDTH_COST : 0;
+    double b    = rock_bias(f);
+    return sqrt(b * b + w * w);
 }
 
 static void rock_fit_add(rock_fit_t *a, const rock_fit_t *b) {
@@ -3184,17 +3233,19 @@ static rock_fit_t rock_pool(const rock_take_t *t, size_t n, long g,
     return f;
 }
 
-/* The largest bias that cannot be told apart from the best candidate's, or
+/* The largest cost that cannot be told apart from the best candidate's, or
  * -1 when no candidate keeps every stroke. The wobble says how finely these
  * cycles can measure a bias at all: its standard error. */
 static double rock_limit(const rock_take_t *t, size_t n, int side) {
     double     lo = -1;
     rock_fit_t best = { 0 };
     for (long g = 0; g < (long)side * side; g++) {
+        float      mm[2];
         rock_fit_t f = rock_pool(t, n, g, NULL);
-        if (f.ok && (lo < 0 || rock_bias(&f) < lo)) {
+        rock_cand(g, side, mm);
+        if (f.ok && (lo < 0 || rock_cost(&f, mm) < lo)) {
             best = f;
-            lo   = rock_bias(&f);
+            lo   = rock_cost(&f, mm);
         }
     }
     if (lo < 0)
@@ -3213,19 +3264,19 @@ static long rock_smallest(const rock_take_t *t, size_t n, int side,
                           double limit, const float *ceil) {
     long   pick = -1;
     int    pick_size = 0;
-    double pick_bias = 0;
+    double pick_cost = 0;
     for (long g = 0; g < (long)side * side; g++) {
         float mm[2];
         rock_cand(g, side, mm);
         if (ceil && (mm[0] > ceil[0] + 1e-4f || mm[1] > ceil[1] + 1e-4f))
             continue;
         rock_fit_t f = rock_pool(t, n, g, NULL);
-        if (!f.ok || rock_bias(&f) > limit)
+        if (!f.ok || rock_cost(&f, mm) > limit)
             continue;
         int size = (int)(g / side + g % side);
         if (pick < 0 || size < pick_size ||
-            (size == pick_size && rock_bias(&f) < pick_bias)) {
-            pick = g; pick_size = size; pick_bias = rock_bias(&f);
+            (size == pick_size && rock_cost(&f, mm) < pick_cost)) {
+            pick = g; pick_size = size; pick_cost = rock_cost(&f, mm);
         }
     }
     return pick;
@@ -3312,7 +3363,7 @@ static int rock_solve(rock_take_t *t, size_t n, int side, rock_result_t *r) {
         r->verdict = ROCK_NEW;          /* no one setting to compare with */
     } else if (!r->was.ok) {
         r->verdict = ROCK_STROKES;
-    } else if (rock_bias(&r->was) > r->limit &&
+    } else if (rock_cost(&r->was, now) > r->limit &&
                rock_bias(&r->was) - rock_bias(&r->will) >= ROCK_MIN_GAIN) {
         r->verdict = ROCK_EVENER;
     } else {
@@ -3356,7 +3407,7 @@ static void rock_print_verdict(const rock_result_t *r) {
         printf("Evener: %.1f%% uneven instead of %.1f%%.\n", will, was);
         break;
         case ROCK_SMALLER:
-        printf("Snappier: the rhythm is the same (%.1f%% uneven, was %.1f%%), "
+        printf("Snappier: about the same rhythm (%.1f%% uneven, was %.1f%%), "
                "on smaller backplates.\n", will, was);
         break;
         case ROCK_STROKES:
@@ -3369,6 +3420,12 @@ static void rock_print_verdict(const rock_result_t *r) {
     }
     if (r->at_max)
         printf("One key is at the widest backplate tried.\n");
+    const rock_fit_t *f = &r->will;
+    double up = (f->sum[K1_LIFT] + f->sum[K2_LIFT]) / 2 / f->n;
+    if (up > ROCK_AGREE)
+        printf("Both fingers stay up about %.0f%% too long. Landing sooner "
+               "evens that out better than\na wider backplate would.\n",
+               100.0 * up);
 }
 
 /* --- the guided takes --- */
@@ -3431,9 +3488,9 @@ static int calib_take_end(calib_t *c) {
     c->take[c->n_takes++] = t;
     c->rep     = NULL;              /* the take owns them now */
     c->cap_rep = 0;
-    printf("%4d  %5.0f  %6d  %5.1f%%  %4.1f%%  %s\n", c->n_takes,
-           60e9 / t.cycle_ns, cycles, 100.0 * t.wobble, 100.0 * t.bias,
-           t.good ? "good" : "too uneven, skipped");
+    printf("%4d  %5.0f  %6d  %5.1f%%  %4.1f%%  ", c->n_takes,
+           60e9 / t.cycle_ns, cycles, 100.0 * t.wobble, 100.0 * t.bias);
+    rock_print_judged(&t);
 
     int rc   = rock_solve(c->take, (size_t)c->n_takes, c->side, &c->res);
     int done = (rc == 0 && c->res.agree) || c->n_takes == CALIB_MAX_TAKES;
@@ -3484,6 +3541,12 @@ static int calib_feed(calib_t *c, const float mm[2], uint64_t t_ns) {
 static int calib_report(const calib_t *c, const char *config_path) {
     const rock_result_t *r = &c->res;
     putchar('\n');
+    if (r->n_good < ROCK_WANT_TAKES) {
+        printf("%d takes, and only %d even enough to solve from. A metronome, "
+               "or another tempo,\nmay help. backplate_mm is best left as it "
+               "is until then.\n", c->n_takes, r->n_good);
+        return EXIT_FAILURE;
+    }
     if (!r->agree) {
         printf("%d takes, and no %d of them agree. Take a break, or try "
                "another tempo, and run\nthis again.\n", c->n_takes,
