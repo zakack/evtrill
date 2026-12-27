@@ -2896,8 +2896,12 @@ static int run_loop(dev_list_t *devs, const oid_config_t *cfg,
 #define ROCK_FREE_MM     0.5    /* mean width of a pair that costs nothing */
 #define ROCK_WIDTH_COST  0.3    /* bias each mm of mean width past it is worth */
 #define ROCK_MIN_CYCLES  3      /* fewer cannot tell bias from wobble */
-#define ROCK_MAX_WOBBLE  0.12
-#define ROCK_MAX_BIAS    0.12   /* left over under the best candidate */
+#define ROCK_MAX_WOBBLE  0.18   /* past either of these a take is not good... */
+#define ROCK_MAX_BIAS    0.18   /* (left over under the best candidate) */
+#define ROCK_ROUGH_WOBBLE 0.40  /* ... and past these it says nothing at all */
+#define ROCK_ROUGH_BIAS  0.25
+#define ROCK_MAX_SE      0.03   /* how finely a confident answer measures bias */
+#define ROCK_START       0.10   /* of travel: the unmeasured starting point */
 #define ROCK_WANT_TAKES  3      /* takes that must agree */
 #define ROCK_AGREE       0.04   /* takes this close always agree */
 #define ROCK_MIN_GAIN    0.01   /* of a gap; less is not worth a change */
@@ -2944,17 +2948,22 @@ typedef struct {
     double               wobble, bias;
     double               left;      /* bias the best candidate leaves */
     double               up_ms, down_ms;    /* mean gaps as played */
+    int                  loose;     /* the slot whose gap varies most ... */
+    double               loose_ms[2];       /* ... from, to (one deviation) */
     rock_fit_t           now;       /* under cfg; not ok if cfg loses strokes */
     rock_fit_t          *grid;      /* per candidate */
-    int                  good;      /* even enough to solve from */
+    int                  good;      /* even enough to count */
+    int                  rough;     /* or at least worth an estimate */
     int                  used;      /* part of the answer */
 } rock_take_t;
 
-enum { ROCK_KEEP, ROCK_EVENER, ROCK_SMALLER, ROCK_STROKES, ROCK_NEW };
+enum { ROCK_KEEP, ROCK_EVENER, ROCK_SMALLER, ROCK_STROKES, ROCK_NEW,
+       ROCK_ROUGH, ROCK_DEFAULT };
 
 typedef struct {
     int        n_good, n_used;
-    int        agree;       /* enough takes tell the same story */
+    int        agree;       /* enough takes tell the same story, clearly */
+    int        fits_now;    /* a rough answer cannot fault the current pair */
     int        verdict;     /* ROCK_KEEP or why to change */
     float      mm[2];       /* the answer */
     int        at_max;      /* ... is the widest candidate on some key */
@@ -3140,6 +3149,14 @@ static int rock_take_init(rock_take_t *t, const rock_report_t *rep, size_t n,
                 double up = (f.sum[K1_LIFT] + f.sum[K2_LIFT]) / 2 / f.n;
                 t->up_ms   = t->cycle_ns / ROCK_SLOTS / 1e6 * (1 + up);
                 t->down_ms = t->cycle_ns / ROCK_SLOTS / 1e6 * (1 - up);
+                t->loose   = 0;
+                for (int k = 1; k < ROCK_SLOTS; k++)
+                    if (f.ss[k] > f.ss[t->loose]) t->loose = k;
+                double mean = 1 + f.sum[t->loose] / f.n;
+                double sd   = sqrt(f.ss[t->loose] / (f.n - 1));
+                for (int e = 0; e < 2; e++)
+                    t->loose_ms[e] = t->cycle_ns / ROCK_SLOTS / 1e6 *
+                                     (mean + (e ? sd : -sd));
             }
         }
     }
@@ -3163,29 +3180,36 @@ static int rock_take_init(rock_take_t *t, const rock_report_t *rep, size_t n,
     }
     t->good = t->wobble <= ROCK_MAX_WOBBLE &&
               t->left >= 0 && t->left <= ROCK_MAX_BIAS;
+    t->rough = t->wobble <= ROCK_ROUGH_WOBBLE &&
+               t->left >= 0 && t->left <= ROCK_ROUGH_BIAS;
     return t->cycles;
 }
 
-/* The end of a take's row, and for a take a backplate cannot help, what the
- * player could do about it. A steady rock can still be far from even: with
- * nothing to hear, a finger that hovers makes notes in close pairs. Widening
- * the backplates only trims that by a few milliseconds, so solving from it
- * would answer with the widest pair every time and still be uneven. */
+/* The end of a take's row, and for one that is not good, what was uneven in
+ * it. A steady rock can still be far from even: with nothing to hear, a finger
+ * that hovers makes notes in close pairs. Widening the backplates only trims
+ * that by a few milliseconds, so solving from it would answer with the widest
+ * pair every time and still be uneven. */
 static void rock_print_judged(const rock_take_t *t) {
+    static const char *const slot[ROCK_SLOTS] = {
+        "the time k1 is up", "the wait from k1 landing to k2 lifting",
+        "the time k2 is up", "the wait from k2 landing to k1 lifting",
+    };
     if (t->good)
         printf("good\n");
-    else if (t->wobble > ROCK_MAX_WOBBLE)
-        printf("too uneven, skipped\n");
     else if (t->left < 0)
-        printf("no backplate keeps every stroke, skipped\n");
-    else if (t->up_ms > t->down_ms)
-        printf("skipped: up %.0f ms, down %.0f ms\n"
-               "      Those should match. Let both keys rest down longer "
-               "before the next lift.\n", t->up_ms, t->down_ms);
+        printf("some strokes stop short\n"
+               "      Land both keys all the way down.\n");
+    else if (t->left > ROCK_MAX_BIAS)
+        printf("up %.0f ms, down %.0f ms\n"
+               "      Those should match. %s\n", t->up_ms, t->down_ms,
+               t->up_ms > t->down_ms
+                   ? "Let both keys rest down longer before the next lift."
+                   : "Lift a little sooner after each landing.");
     else
-        printf("skipped: up %.0f ms, down %.0f ms\n"
-               "      Those should match. Lift a little sooner after each "
-               "landing.\n", t->up_ms, t->down_ms);
+        printf("wobbly\n"
+               "      Mostly %s: anywhere from %.0f to %.0f ms.\n",
+               slot[t->loose], t->loose_ms[0], t->loose_ms[1]);
 }
 
 /* What the solver minimises: the bias, and past ROCK_FREE_MM the width.
@@ -3282,6 +3306,29 @@ static long rock_smallest(const rock_take_t *t, size_t n, int side,
     return pick;
 }
 
+/* The pair within `limit` closest to `at`, or -1. For evidence too weak to
+ * trust: the wider the limit the less it moves, where picking the smallest
+ * would run off to nothing. */
+static long rock_nearest(const rock_take_t *t, size_t n, int side,
+                         double limit, const float at[2]) {
+    long  pick = -1;
+    float best = 0;
+    for (long g = 0; g < (long)side * side; g++) {
+        float mm[2];
+        rock_cand(g, side, mm);
+        float d = (mm[0] - at[0]) * (mm[0] - at[0]) +
+                  (mm[1] - at[1]) * (mm[1] - at[1]);
+        if (pick >= 0 && d >= best)
+            continue;
+        rock_fit_t f = rock_pool(t, n, g, NULL);
+        if (f.ok && rock_cost(&f, mm) <= limit) {
+            pick = g;
+            best = d;
+        }
+    }
+    return pick;
+}
+
 /* The used take that strays furthest from the others under candidate `g`, or
  * NULL when they all agree. */
 static rock_take_t *rock_stray(rock_take_t *t, size_t n, long g) {
@@ -3310,39 +3357,62 @@ static rock_take_t *rock_stray(rock_take_t *t, size_t n, long g) {
     return worst;
 }
 
-/* Solve from the good takes. A take that strays is left out while the rest
- * are still a clear majority; otherwise all of them count and `agree` stays
- * 0. Returns -1 when there is nothing to answer with. */
-static int rock_solve(rock_take_t *t, size_t n, int side, rock_result_t *r) {
+/* An answer from takes that do not settle it: how far they move it from a
+ * sensible starting point, which may be not at all. */
+static void rock_estimate(rock_take_t *t, size_t n, const oid_config_t *cfg,
+                          int side, rock_result_t *r) {
+    const float        *now = cfg->analog.backplate_mm;
+    float               start = ROCK_START * cfg->analog.travel_mm;
+    long                pick = -1;
+
+    if (start > ROCK_STEP_MM * (float)side)
+        start = ROCK_STEP_MM * (float)side;
+    r->n_used = 0;
+    for (size_t i = 0; i < n; i++)
+        r->n_used += t[i].used = r->n_good >= ROCK_WANT_TAKES ? t[i].good
+                                                              : t[i].rough;
+    r->mm[0] = r->mm[1] = start;
+    if (r->n_used && (r->limit = rock_limit(t, n, side)) >= 0)
+        pick = rock_nearest(t, n, side, r->limit, r->mm);
+    if (pick < 0 || pick / side == side - 1 || pick % side == side - 1) {
+        r->verdict = ROCK_DEFAULT;      /* nothing usable, or no end to it */
+        return;
+    }
+    r->verdict = ROCK_ROUGH;
+    rock_cand(pick, side, r->mm);
+    r->was      = rock_pool(t, n, -1, NULL);
+    r->will     = rock_pool(t, n, pick, NULL);
+    r->fits_now = r->was.ok && rock_cost(&r->was, now) <= r->limit;
+}
+
+/* Solve from one or more takes; there is always an answer. A good take that
+ * strays is left out while the rest are still a clear majority. When the good
+ * ones are too few, too different or too wobbly to settle it, `agree` stays 0
+ * and the answer is an estimate or the starting point. */
+static void rock_solve(rock_take_t *t, size_t n, int side, rock_result_t *r) {
     memset(r, 0, sizeof(*r));
     for (size_t i = 0; i < n; i++)
         r->n_good += t[i].used = t[i].good;
-    if (!r->n_good)
-        return -1;
 
     int  left = r->n_good;
     long pick = -1;
     while (left >= ROCK_WANT_TAKES && left * 3 > r->n_good * 2) {
         r->limit = rock_limit(t, n, side);
-        pick     = rock_smallest(t, n, side, r->limit, NULL);
-        if (pick < 0)
+        if (r->limit < 0)
             break;
+        pick = rock_smallest(t, n, side, r->limit, NULL);
         rock_take_t *stray = rock_stray(t, n, pick);
         if (!stray) {
-            r->agree = 1;
+            rock_fit_t f = rock_pool(t, n, pick, NULL);
+            r->agree = rock_wobble(&f) / sqrt(f.n) <= ROCK_MAX_SE;
             break;
         }
         stray->used = 0;
         left--;
     }
     if (!r->agree) {
-        for (size_t i = 0; i < n; i++)
-            t[i].used = t[i].good;
-        left     = r->n_good;
-        r->limit = rock_limit(t, n, side);
-        pick     = rock_smallest(t, n, side, r->limit, NULL);
-        if (pick < 0)
-            return -1;
+        rock_estimate(t, n, t[0].cfg, side, r);
+        return;
     }
     r->n_used = left;
     r->was    = rock_pool(t, n, -1, NULL);
@@ -3384,12 +3454,11 @@ static int rock_solve(rock_take_t *t, size_t n, int side, rock_result_t *r) {
             r->will    = r->was;
             r->mm[0]   = now[0];
             r->mm[1]   = now[1];
-            return 0;
+            return;
         }
     }
     rock_cand(pick, side, r->mm);
     r->at_max = pick / side == side - 1 || pick % side == side - 1;
-    return 0;
 }
 
 static void rock_print_verdict(const rock_result_t *r) {
@@ -3400,6 +3469,27 @@ static void rock_print_verdict(const rock_result_t *r) {
     }
     printf("  backplate_mm: [%.2f, %.2f]\n\n", (double)r->mm[0],
            (double)r->mm[1]);
+    if (r->verdict == ROCK_DEFAULT) {
+        printf("This is a starting point, not a measurement: these takes "
+               "could not be solved from.\nIf your current setting already "
+               "plays well, keep it.\n");
+        return;
+    }
+    if (r->verdict == ROCK_ROUGH) {
+        if (r->n_good < ROCK_WANT_TAKES)
+            printf("Low confidence: %s good take%s. ",
+                   r->n_good == 0 ? "no" : r->n_good == 1 ? "only one"
+                                                          : "only two",
+                   r->n_good == 1 ? "" : "s");
+        else
+            printf("Low confidence: these takes do not settle it. ");
+        printf("This is a rough estimate, as close\nto a common starting "
+               "point as the takes allow.\n");
+        if (r->fits_now)
+            printf("They fit your current setting about as well, so keep that "
+                   "if it plays well.\n");
+        return;
+    }
     double was = 100.0 * rock_uneven(&r->was);
     double will = 100.0 * rock_uneven(&r->will);
     switch (r->verdict) {
@@ -3430,9 +3520,9 @@ static void rock_print_verdict(const rock_result_t *r) {
 
 /* --- the guided takes --- */
 
-#define CALIB_CYCLES     10     /* fewer is too short a take to count */
+#define CALIB_CYCLES     6      /* fewer is too short a take to count */
 #define CALIB_ENOUGH     20     /* tell the player they can lift off */
-#define CALIB_MAX_TAKES  8      /* then stop asking */
+#define CALIB_MAX_TAKES  6      /* then answer with what there is */
 
 typedef struct {
     const oid_config_t *cfg;
@@ -3446,6 +3536,7 @@ typedef struct {
     size_t              n_rep, cap_rep;
     rock_take_t         take[CALIB_MAX_TAKES];
     int                 n_takes;
+    int                 tried;      /* rocked at all, however briefly */
     rock_result_t       res;
 } calib_t;
 
@@ -3476,6 +3567,7 @@ static int calib_take_end(calib_t *c) {
     if (cycles < CALIB_CYCLES) {
         free(t.grid);
         /* A stray stroke is not a failed take. */
+        c->tried |= cycles > 0;
         if (cycles)
             printf("  --    too short: %d full cycle%s, keep going to about "
                    "%d\n", cycles, cycles == 1 ? "" : "s", CALIB_ENOUGH);
@@ -3492,10 +3584,13 @@ static int calib_take_end(calib_t *c) {
            60e9 / t.cycle_ns, cycles, 100.0 * t.wobble, 100.0 * t.bias);
     rock_print_judged(&t);
 
-    int rc   = rock_solve(c->take, (size_t)c->n_takes, c->side, &c->res);
-    int done = (rc == 0 && c->res.agree) || c->n_takes == CALIB_MAX_TAKES;
+    rock_solve(c->take, (size_t)c->n_takes, c->side, &c->res);
+    int done = c->res.agree || c->n_takes == CALIB_MAX_TAKES;
     if (!done && c->res.n_good >= ROCK_WANT_TAKES)
-        printf("      these takes do not agree yet, another one will help\n");
+        printf("      these takes do not settle it yet, another one will "
+               "help\n");
+    if (!done && c->n_takes == ROCK_WANT_TAKES)
+        printf("      (Ctrl-C now gives you a rough answer from these)\n");
     fflush(stdout);
     return done;
 }
@@ -3537,30 +3632,20 @@ static int calib_feed(calib_t *c, const float mm[2], uint64_t t_ns) {
     return 0;
 }
 
-/* What it came to. Returns the exit status. */
-static int calib_report(const calib_t *c, const char *config_path) {
+/* What it came to. */
+static void calib_report(const calib_t *c, const char *config_path) {
     const rock_result_t *r = &c->res;
     putchar('\n');
-    if (r->n_good < ROCK_WANT_TAKES) {
-        printf("%d takes, and only %d even enough to solve from. A metronome, "
-               "or another tempo,\nmay help. backplate_mm is best left as it "
-               "is until then.\n", c->n_takes, r->n_good);
-        return EXIT_FAILURE;
+    if (r->agree) {
+        printf("%d takes agree", r->n_used);
+        if (r->n_used < r->n_good) {
+            printf(", without take");
+            for (int i = 0; i < c->n_takes; i++)
+                if (c->take[i].good && !c->take[i].used)
+                    printf(" %d", i + 1);
+        }
+        printf(".\n\n");
     }
-    if (!r->agree) {
-        printf("%d takes, and no %d of them agree. Take a break, or try "
-               "another tempo, and run\nthis again.\n", c->n_takes,
-               ROCK_WANT_TAKES);
-        return EXIT_FAILURE;
-    }
-    printf("%d takes agree", r->n_used);
-    if (r->n_used < r->n_good) {
-        printf(", without take");
-        for (int i = 0; i < c->n_takes; i++)
-            if (c->take[i].good && !c->take[i].used)
-                printf(" %d", i + 1);
-    }
-    printf(".\n\n");
     rock_print_verdict(r);
     if (r->verdict != ROCK_KEEP) {
         printf("\nPut that line under `analog:` in %s, then\n"
@@ -3571,7 +3656,6 @@ static int calib_report(const calib_t *c, const char *config_path) {
             printf("(That file does not exist yet: copy %s there first.)\n",
                    DEF_CONFIG);
     }
-    return EXIT_SUCCESS;
 }
 
 /* -C: guided calibration. Passive like -T, so the player hears and sees
@@ -3622,7 +3706,8 @@ static int analog_calibrate(const oid_config_t *cfg, const char *config_path,
            "  1. Plant both keys.\n"
            "  2. Rock for about 8 seconds.\n"
            "  3. Lift both off. That ends the take.\n\n"
-           "Repeat until %d takes agree. Ctrl-C to stop.\n\n"
+           "Repeat until %d takes agree. Ctrl-C stops early, with a rough answer if there is\n"
+           "anything to go on.\n\n"
            "take    bpm  cycles  wobble   bias\n",
            k1n ? k1n : "?", k2n ? k2n : "?",
            (double)cfg->analog.backplate_mm[0],
@@ -3636,13 +3721,19 @@ static int analog_calibrate(const oid_config_t *cfg, const char *config_path,
         int      got = analog_read_pair(ad, cfg, mm, &t_ns);
         if (got < 0)
             break;
-        if (got && calib_feed(&c, mm, t_ns)) {
-            rc = calib_report(&c, config_path);
+        if (got && calib_feed(&c, mm, t_ns))
             break;
-        }
     }
-    if (!g_running)
-        printf("%sStopped.\n", c.live ? "\33[2K\r" : "");
+    if (c.live)
+        printf("\33[2K\r");
+    if (c.n_takes || c.tried) {
+        if (!c.n_takes)         /* nothing long enough: the starting point */
+            rock_estimate(NULL, 0, cfg, c.side, &c.res);
+        calib_report(&c, config_path);
+        rc = EXIT_SUCCESS;
+    } else {
+        printf("Stopped.\n");
+    }
     fflush(stdout);
 
     if (tty) {

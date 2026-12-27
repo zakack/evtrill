@@ -282,7 +282,12 @@ the discriminator. Case B is the headline assertion.
 - Mean width past `ROCK_FREE_MM` costs (`rock_cost`), the split between the
   keys does not. Fingers that hover ask for ever wider backplates on both keys;
   without the cost the answer is the widest pair tried, whatever the split.
-- A take whose bias stays above `ROCK_MAX_BIAS` under every candidate is
-  skipped however steady it is, and the player is told what to change.
+- A take whose bias stays above `ROCK_MAX_BIAS` under every candidate does not
+  count however steady it is, and every such take says what was uneven.
+- There is always an answer. Without enough agreeing takes (`ROCK_MAX_SE`
+  included) `rock_estimate` gives the pair nearest the starting point that the
+  takes allow, never the smallest: weak evidence allows nearly anything. When
+  they say nothing, or point at the widest pair, it is the starting point
+  itself. Only an `agree` answer is presented as measured.
 - `-C` makes no sound. The player brings the metronome, and the tempo is read
   from the take.

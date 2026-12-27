@@ -220,7 +220,7 @@ static float rock_depth(const rock_t *r, int k, double ms, const double *up,
 /* Plant, rock at 400ms a cycle, lift off. Returns calib_feed's verdict. */
 static int rock_take(calib_t *c, const rock_t *r) {
     double up[2][64], dn[2][64], t = 200;
-    unsigned seed = 1;
+    static unsigned seed = 1;       /* no two takes wobble alike */
     for (int i = 0; i < r->cycles * 4; i++, t += 100) {
         seed = seed * 1103515245u + 12345u;
         double at = t + r->jitter_ms * (((seed >> 16) % 201) / 100.0 - 1.0);
@@ -1382,7 +1382,7 @@ skip_t:
         bp[0] = bp[1] = 0.10f;
         calib_init(&c, &cfg, 0);
         rock_t shorty = r, wobbly = r, odd = r, resting = r;
-        shorty.cycles     = 5;
+        shorty.cycles     = 5;    /* four whole ones */
         wobbly.jitter_ms  = 30;
         odd.late_k2       = 25;
         resting.rest      = 0.50f;
@@ -1427,9 +1427,31 @@ skip_t:
         rock_take(&c, &pairs);
         expect_int("a steady rock no backplate can even is not solved from",
                    c.n_takes == 1 && c.res.n_good == 0, 1);
+        expect_int("  there is still an answer, the starting point",
+                   c.res.verdict, ROCK_DEFAULT);
+        expect_near("  k1 at 10% of travel", c.res.mm[0], 0.40f, 0.001f);
+        int over = 0;
+        for (int i = 1; i < CALIB_MAX_TAKES; i++) over = rock_take(&c, &pairs);
+        expect_int("  and it does not ask forever", over, 1);
         calib_free(&c);
 
-        /* 7. A backplate the player does not reach loses the strokes. */
+        /* 7. Wobbly takes: an estimate, marked as one, that leans the way
+         * the takes do without going far from the starting point. */
+        rock_t rough = r;
+        rough.even[0]   = 0.10f;
+        rough.even[1]   = 1.10f;
+        rough.jitter_ms = 30;
+        calib_init(&c, &cfg, 0);
+        for (int i = 0; i < 3; i++) rock_take(&c, &rough);
+        expect_int("wobbly takes give a rough estimate", c.res.verdict,
+                   ROCK_ROUGH);
+        expect_int("  not a confident one", c.res.agree, 0);
+        expect_int("  leaning towards k2", c.res.mm[1] > c.res.mm[0], 1);
+        expect_int("  within reason", c.res.mm[0] >= 0.10f &&
+                   c.res.mm[1] <= 1.10f, 1);
+        calib_free(&c);
+
+        /* 8. A backplate the player does not reach loses the strokes. */
         rock_t shy = r;
         shy.shy_mm = 0.10f;
         bp[0] = bp[1] = 0.05f;

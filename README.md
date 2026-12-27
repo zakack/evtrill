@@ -150,7 +150,8 @@ click. It then prints a line to paste into the config:
 ```
 take    bpm  cycles  wobble   bias
    1    158      20    7.5%  18.5%  good
-   2    159      20   34.8%  19.4%  too uneven, skipped
+   2    159      20   34.8%  19.4%  wobbly
+      Mostly the time k2 is up: anywhere from 55 to 130 ms.
    3    158      20    9.9%  16.1%  good
    4    158      20    8.7%  17.0%  good
 
@@ -160,9 +161,13 @@ take    bpm  cycles  wobble   bias
 ```
 
 **Bias** is unevenness that repeats every cycle, which a backplate can fix.
-**Wobble** is the rest, which only practice can. A take is also skipped when it is
-steady but too lopsided for any backplate, usually because the fingers stay up
-much longer than they stay down. When several settings are as
+**Wobble** is the rest, which only practice can. A take that
+does not count says what was uneven in it, such as fingers that stay up much
+longer than they stay down.
+
+You always get a number. If six takes do not settle it, or you stop early with
+Ctrl-C, it is a rough estimate marked as low confidence, or failing that a
+common starting point. When several settings are as
 even as each other it picks the smallest: the rock feels snappier, and
 alt-tapping is less likely to arm the latch. Play with the result, and run it
 again if you don't like it.

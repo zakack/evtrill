@@ -112,36 +112,29 @@ int main(int argc, char **argv) {
                    ROCK_MIN_CYCLES, path);
     }
 
-    rock_result_t r;
-    int           rc = rock_solve(t, n, side, &r);
-    if (rc != 0) {
-        printf(r.n_good ? "\nNo backplate keeps every stroke of the good "
-                          "takes.\n"
-                        : "\nNo take is even enough to solve from.\n");
-    } else {
-        printf("\nEach gap against an even one, over %d cycles from %d "
-               "take%s:\n", r.will.n, r.n_used, r.n_used == 1 ? "" : "s");
-        printf("  %-14s  %7s  %7s  %7s  %7s   %6s  %6s\n", "",
-               "k1 up", "k1 down", "k2 up", "k2 down", "bias", "uneven");
-        if (r.was.ok)
-            print_fit("as played", &r.was);
-        if (r.verdict != ROCK_KEEP) {
-            char label[32];
-            snprintf(label, sizeof(label), "[%.2f, %.2f]", (double)r.mm[0],
-                     (double)r.mm[1]);
-            print_fit(label, &r.will);
+    if (n) {
+        rock_result_t r;
+        rock_solve(t, n, side, &r);
+        if (r.verdict != ROCK_DEFAULT) {
+            printf("\nEach gap against an even one, over %d cycles from %d "
+                   "take%s:\n", r.will.n, r.n_used, r.n_used == 1 ? "" : "s");
+            printf("  %-14s  %7s  %7s  %7s  %7s   %6s  %6s\n", "",
+                   "k1 up", "k1 down", "k2 up", "k2 down", "bias", "uneven");
+            if (r.was.ok)
+                print_fit("as played", &r.was);
+            if (r.verdict != ROCK_KEEP) {
+                char label[32];
+                snprintf(label, sizeof(label), "[%.2f, %.2f]",
+                         (double)r.mm[0], (double)r.mm[1]);
+                print_fit(label, &r.will);
+            }
         }
         putchar('\n');
         rock_print_verdict(&r);
-        for (size_t i = 0; i < n; i++)
+        for (size_t i = 0; r.agree && i < n; i++)
             if (t[i].good && !t[i].used)
                 printf("Take %zu does not match the others and was left "
                        "out.\n", i + 1);
-        if (r.n_good < ROCK_WANT_TAKES)
-            printf("Provisional: %d good takes make a solid answer.\n",
-                   ROCK_WANT_TAKES);
-        else if (!r.agree)
-            printf("Provisional: these takes do not agree with each other.\n");
     }
 
     for (size_t i = 0; i < n; i++) free(t[i].grid);
@@ -151,5 +144,5 @@ int main(int argc, char **argv) {
         config_free(&cfg[i]);
     }
     free(t); free(tr); free(cfg); free(rep);
-    return rc == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    return n ? EXIT_SUCCESS : EXIT_FAILURE;
 }
