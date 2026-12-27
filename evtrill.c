@@ -2884,8 +2884,8 @@ static int run_loop(dev_list_t *devs, const oid_config_t *cfg,
  *   bias    the average over cycles: the same gap long every time. This is
  *           what a backplate can correct, and what the solver minimises.
  *   wobble  the spread around that average. No threshold removes it; it says
- *           how far the bias can be trusted, and past a limit the take is
- *           skipped.
+ *           how far the bias can be trusted, and past a limit the take does
+ *           not count.
  *
  * Every candidate is a full pass of the take through analog_report, so the
  * solver judges what the daemon would do, and it has to keep the strokes that

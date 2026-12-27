@@ -27,9 +27,9 @@ way.
 
 The tools build as part of `all` on purpose. Each one `#include`s `evtrill.c`
 (`replay` and `rocksolve` through `tools/trace.h`, the trace loader) and stubs
-at most `libevdev_uinput_write_event`, so they run the daemon's own code. Keep it that way: logic the tools need belongs in
-`evtrill.c`, called by both (`analog_report` is the per-report path both
-tools and `analog_drain` share).
+at most `libevdev_uinput_write_event`, so they run the daemon's own code. Keep
+it that way: logic the tools need belongs in `evtrill.c`, called by both
+(`analog_report` is the per-report path the tools and `analog_drain` share).
 
 - **`machinetest`** — assertions, cases A–Y. Each case prints its letter and
   what it pins; read the case before changing the behaviour it names. It logs
@@ -74,8 +74,9 @@ packaged default; CMake bakes both paths in (`SYS_CONFIG`, `DEF_CONFIG`). A
 config that exists but fails to load is an error, never a fall back to the
 default. For development, run `./build/evtrill -c config.yaml` as root or as a
 user in `input`. `-A` (live depth monitor), `-C` (guided calibration)
-and `-T` (trace) grab nothing and create no virtual keyboard. `-i DIR` replaces `/dev/input` as the directory
-scanned and watched, for testing against symlinks to synthetic devices.
+and `-T` (trace) grab nothing and create no virtual keyboard. `-i DIR` replaces
+`/dev/input` as the directory scanned and watched, for testing against
+symlinks to synthetic devices.
 
 ## Config
 
@@ -159,7 +160,6 @@ formats:
    is dropped after `release_stuck` releases what it held; the loop runs on
    with zero devices. Losing the analog board drops to the digital path, and
    `analog_reconcile` reopens it (quietly) on each rescan.
-
 7. **Calibration** — `rock_*` is the solver, `calib_*` the guided takes over
    it. Both are offline: every candidate runs a take through `analog_report`
    with `g_no_output` set, which stops `vkbd_write`.
