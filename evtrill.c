@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <limits.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <sched.h>
@@ -43,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1727,6 +1729,42 @@ static void analog_dev_close(analog_dev_t *ad) {
  * board, and so a key's usage id can be discovered when the keymap walk
  * comes up empty. Deliberately touches nothing else - no grab, no uinput -
  * so it is safe to run alongside a live daemon. */
+/* Wait for one report and pick out the depths of the board's first pair, for
+ * the passive modes. A key absent from the report is at rest. Returns 1 with
+ * a report, 0 when there is none yet, -1 when the board is gone. */
+static int analog_read_pair(const analog_dev_t *ad, const oid_config_t *cfg,
+                            float depth[2], uint64_t *t_ns) {
+    struct pollfd pfd = { .fd = ad->fd, .events = POLLIN };
+    int           pr  = poll(&pfd, 1, 200);
+    if (pr < 0)
+        return errno == EINTR ? 0 : -1;
+    if (pr == 0)
+        return 0;
+
+    unsigned char buf[ANALOG_V2_REPORT];
+    ssize_t       n = read(ad->fd, buf, sizeof(buf));
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EINTR) return 0;
+        LOG_ERR("read(%s): %s", ad->path, strerror(errno));
+        return -1;
+    }
+    if (n == 0)
+        return -1;
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    *t_ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+
+    analog_sample_t s[ANALOG_SLOTS];
+    int ns = analog_decode(ad->fmt, buf, (size_t)n, s, ANALOG_SLOTS);
+    depth[0] = depth[1] = 0.0f;
+    for (int i = 0; i < ns; i++)
+        for (int k = 0; k < 2; k++)
+            if (s[i].code == ad->pair[0].usage[k])
+                depth[k] = s[i].depth * cfg->analog.travel_mm;
+    return 1;
+}
+
 /* -T: dump the travel of k1/k2 to stdout, one line per hardware report,
  * so a play session can be replayed through the state machine offline.
  *
@@ -1768,8 +1806,6 @@ static int analog_trace(const oid_config_t *cfg, const char *config_path,
     analog_dev_t *ad = analog_dev_open(cfg, input_dir, cfg_trace_pair(cfg), 0);
     if (!ad)
         return EXIT_FAILURE;
-    const analog_pair_t *tp = &ad->pair[0];
-
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_signal;
@@ -1782,8 +1818,8 @@ static int analog_trace(const oid_config_t *cfg, const char *config_path,
 
     printf("# evtrill trace v1\n");
     printf("# travel_mm=%.4f\n", (double)cfg->analog.travel_mm);
-    printf("# t0_monotonic_ns=%lld\n",
-           (long long)t0.tv_sec * 1000000000LL + t0.tv_nsec);
+    long long t0_ns = (long long)t0.tv_sec * 1000000000LL + t0.tv_nsec;
+    printf("# t0_monotonic_ns=%lld\n", t0_ns);
     printf("# t0_realtime_ns=%lld\n",
            (long long)t0_real.tv_sec * 1000000000LL + t0_real.tv_nsec);
     /* Absolute, so a trace recorded with `-c config.yaml` still says which
@@ -1811,40 +1847,19 @@ static int analog_trace(const oid_config_t *cfg, const char *config_path,
     fflush(stdout);
 
     LOG_INFO("Tracing %sk1/k2 travel to stdout. Play normally; Ctrl-C to "
-             "stop.", pair_tag(cfg, tp->idx));
+             "stop.", pair_tag(cfg, ad->pair[0].idx));
 
     unsigned long   lines   = 0;
 
     while (g_running) {
-        struct pollfd pfd = { .fd = ad->fd, .events = POLLIN };
-        int pr = poll(&pfd, 1, 200);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
+        float    depth[2];
+        uint64_t t_ns;
+        int      got = analog_read_pair(ad, cfg, depth, &t_ns);
+        if (got < 0)
             break;
-        }
-        if (pr == 0) continue;
-
-        unsigned char buf[ANALOG_V2_REPORT];
-        ssize_t       n = read(ad->fd, buf, sizeof(buf));
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EINTR) continue;
-            LOG_ERR("read(%s): %s", ad->path, strerror(errno));
-            break;
-        }
-
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long long us = (long long)(now.tv_sec - t0.tv_sec) * 1000000
-                     + (now.tv_nsec - t0.tv_nsec) / 1000;
-
-        analog_sample_t s[ANALOG_SLOTS];
-        int             ns = analog_decode(ad->fmt, buf, (size_t)n, s,
-                                           ANALOG_SLOTS);
-        float depth[2] = { 0.0f, 0.0f };
-        for (int i = 0; i < ns; i++)
-            for (int k = 0; k < 2; k++)
-                if (s[i].code == tp->usage[k])
-                    depth[k] = s[i].depth * cfg->analog.travel_mm;
+        if (!got)
+            continue;
+        long long us = ((long long)t_ns - t0_ns) / 1000;
 
         printf("%lld,%.4f,%.4f\n", us, (double)depth[0], (double)depth[1]);
         lines++;
@@ -1970,6 +1985,16 @@ static int analog_monitor(const char *forced, const char *input_dir,
 static struct libevdev         *vdev  = NULL;
 static struct libevdev_uinput  *uidev = NULL;
 
+/* Set while calibration runs reports through the state machine to see what it
+ * would do: there is no virtual keyboard then. */
+static int g_no_output;
+
+/* The one way a key reaches the virtual keyboard. */
+static void vkbd_write(unsigned type, unsigned code, int value) {
+    if (!g_no_output)
+        libevdev_uinput_write_event(uidev, type, code, value);
+}
+
 /* Virtual keyboard with a fixed keyboard-wide key set plus configured
  * pair keys. uinput capabilities are immutable after creation and hotplugged
  * keyboards may carry codes a startup-time union wouldn't have, so every
@@ -2063,9 +2088,8 @@ static void machine_apply(machine_t *in, int is_k1, int value, int mode,
             if (is_k1) in->k1 = value;
             else       in->k2 = value;
         }
-        libevdev_uinput_write_event(uidev, EV_KEY,
-                                    is_k1 ? cfg->k1 : cfg->k2, value);
-        libevdev_uinput_write_event(uidev, EV_SYN, SYN_REPORT, 0);
+        vkbd_write(EV_KEY, is_k1 ? cfg->k1 : cfg->k2, value);
+        vkbd_write(EV_SYN, SYN_REPORT, 0);
         return;
     }
 
@@ -2081,8 +2105,8 @@ static void machine_apply(machine_t *in, int is_k1, int value, int mode,
         case S_SINGLE: {
         int code = is_k1 ? cfg->k1 : cfg->k2;
         in->act = is_k1;
-        libevdev_uinput_write_event(uidev, EV_KEY, code, 1);
-        libevdev_uinput_write_event(uidev, EV_SYN, SYN_REPORT, 0);
+        vkbd_write(EV_KEY, code, 1);
+        vkbd_write(EV_SYN, SYN_REPORT, 0);
         break;
         }
         case S_RELEASE:
@@ -2095,17 +2119,17 @@ static void machine_apply(machine_t *in, int is_k1, int value, int mode,
         case S_PRESS: {
         int up_code   = in->act ? cfg->k1 : cfg->k2;
         int down_code = in->act ? cfg->k2 : cfg->k1;
-        libevdev_uinput_write_event(uidev, EV_KEY, up_code, 0);
-        libevdev_uinput_write_event(uidev, EV_SYN, SYN_REPORT, 0);
-        libevdev_uinput_write_event(uidev, EV_KEY, down_code, 1);
-        libevdev_uinput_write_event(uidev, EV_SYN, SYN_REPORT, 0);
+        vkbd_write(EV_KEY, up_code, 0);
+        vkbd_write(EV_SYN, SYN_REPORT, 0);
+        vkbd_write(EV_KEY, down_code, 1);
+        vkbd_write(EV_SYN, SYN_REPORT, 0);
         in->act = !in->act;
         break;
         }
         case S_NONE: {
         int up_code = in->act ? cfg->k1 : cfg->k2;
-        libevdev_uinput_write_event(uidev, EV_KEY, up_code, 0);
-        libevdev_uinput_write_event(uidev, EV_SYN, SYN_REPORT, 0);
+        vkbd_write(EV_KEY, up_code, 0);
+        vkbd_write(EV_SYN, SYN_REPORT, 0);
         in->act = 0;
         break;
         }
@@ -2138,7 +2162,7 @@ static void process_event(input_dev_t *in, const struct input_event *ie,
     int is_k1 = 0;
     int p = ie->type == EV_KEY ? pair_of_key(cfg, ie->code, &is_k1) : -1;
     if (p < 0) {
-        libevdev_uinput_write_event(uidev, ie->type, ie->code, ie->value);
+        vkbd_write(ie->type, ie->code, ie->value);
         return;
     }
 
@@ -2271,9 +2295,8 @@ static void analog_latch_set(analog_pair_t *ad, int on,
     /* Emit the difference. */
     for (int k = 0; k < 2; k++) {
         if (from[k] == to[k]) continue;
-        libevdev_uinput_write_event(uidev, EV_KEY,
-                                    k == 0 ? pc->k1 : pc->k2, to[k]);
-        libevdev_uinput_write_event(uidev, EV_SYN, SYN_REPORT, 0);
+        vkbd_write(EV_KEY, k == 0 ? pc->k1 : pc->k2, to[k]);
+        vkbd_write(EV_SYN, SYN_REPORT, 0);
     }
 }
 
@@ -2463,7 +2486,7 @@ static void analog_machine_edge(analog_pair_t *ad, int is_k1, int value,
 }
 
 /* Turn ONE report's worth of depths into edges. Split out of
- * analog_drain so that tools/replay.c and tools/machinetest.c drive this
+ * analog_drain so that the tools drive this
  * exact function instead of reimplementing the ordering - the latch
  * resolution and the edge routing have to happen in this order, and a copy
  * in the tools would be free to drift from the daemon while still passing
@@ -2589,18 +2612,17 @@ static void release_stuck(machine_t *in, const keypair_t *cfg) {
     if (in->mode == MODE_INDEPENDENT) {
         /* no active key while independent; both may be down */
         if (in->k1) {
-            libevdev_uinput_write_event(uidev, EV_KEY, cfg->k1, 0);
-            libevdev_uinput_write_event(uidev, EV_SYN, SYN_REPORT, 0);
+            vkbd_write(EV_KEY, cfg->k1, 0);
+            vkbd_write(EV_SYN, SYN_REPORT, 0);
         }
         if (in->k2) {
-            libevdev_uinput_write_event(uidev, EV_KEY, cfg->k2, 0);
-            libevdev_uinput_write_event(uidev, EV_SYN, SYN_REPORT, 0);
+            vkbd_write(EV_KEY, cfg->k2, 0);
+            vkbd_write(EV_SYN, SYN_REPORT, 0);
         }
         return;
     }
-    libevdev_uinput_write_event(uidev, EV_KEY,
-                                in->act ? cfg->k1 : cfg->k2, 0);
-    libevdev_uinput_write_event(uidev, EV_SYN, SYN_REPORT, 0);
+    vkbd_write(EV_KEY, in->act ? cfg->k1 : cfg->k2, 0);
+    vkbd_write(EV_SYN, SYN_REPORT, 0);
 }
 
 /* Bring the analog interface back after it has gone away.
@@ -2838,6 +2860,892 @@ static int run_loop(dev_list_t *devs, const oid_config_t *cfg,
 }
 
 /* ------------------------------------------------------------------------- */
+/* Calibration                                                               */
+/* ------------------------------------------------------------------------- */
+
+/* Finds the `backplate_mm: [k1, k2]` that makes a player's rock even. `-C`
+ * guides them through the takes; tools/rocksolve.c solves saved traces.
+ *
+ * A rock is a cycle of four notes, and so of four gaps:
+ *
+ *   k1 up    k1 lifts off the backplate  -> k1 lands
+ *   k1 down  k1 lands                    -> k2 lifts
+ *   k2 up    k2 lifts                    -> k2 lands
+ *   k2 down  k2 lands                    -> k1 lifts
+ *
+ * A wider backplate makes its key leave later and arrive earlier, which
+ * shortens that key's "up" gap and lengthens the "down" gaps on either side.
+ * An even rock is four equal gaps.
+ *
+ * Players cannot be asked for a perfect rock, so no single cycle is trusted.
+ * Each gap is measured against its own cycle's length, which takes the tempo
+ * out, and what is left splits in two:
+ *
+ *   bias    the average over cycles: the same gap long every time. This is
+ *           what a backplate can correct, and what the solver minimises.
+ *   wobble  the spread around that average. No threshold removes it; it says
+ *           how far the bias can be trusted, and past a limit the take does
+ *           not count.
+ *
+ * Every candidate is a full pass of the take through analog_report, so the
+ * solver judges what the daemon would do, and it has to keep the strokes that
+ * were played. The plant and the final lift-off are not part of the rhythm
+ * and are left out. */
+#define ROCK_STEP_MM     0.05f  /* between candidates */
+#define ROCK_MAX_MM      1.5f   /* widest candidate, by default */
+#define ROCK_FREE_MM     0.5    /* mean width of a pair that costs nothing */
+#define ROCK_WIDTH_COST  0.3    /* bias each mm of mean width past it is worth */
+#define ROCK_MIN_CYCLES  3      /* fewer cannot tell bias from wobble */
+#define ROCK_MAX_WOBBLE  0.18   /* past either of these a take is not good... */
+#define ROCK_MAX_BIAS    0.18   /* (left over under the best candidate) */
+#define ROCK_ROUGH_WOBBLE 0.40  /* ... and past these it says nothing at all */
+#define ROCK_ROUGH_BIAS  0.25
+#define ROCK_MAX_SE      0.03   /* how finely a confident answer measures bias */
+#define ROCK_START       0.10   /* of travel: the unmeasured starting point */
+#define ROCK_WANT_TAKES  3      /* takes that must agree */
+#define ROCK_AGREE       0.04   /* takes this close always agree */
+#define ROCK_MIN_GAIN    0.01   /* of a gap; less is not worth a change */
+#define ROCK_MIN_SHRINK  0.2f   /* mm; about twice the solver's own error */
+
+/* What made the note. Consecutive slots are consecutive notes of a rock, and
+ * a gap is named by the slot that opens it. */
+enum { K1_LIFT, K1_LAND, K2_LIFT, K2_LAND, ROCK_SLOTS };
+
+typedef struct {
+    uint64_t t_ns;
+    float    mm[2];
+} rock_report_t;
+
+typedef struct {
+    uint64_t t_ns;
+    int      slot;
+    int      stretch;       /* which armed stretch it belongs to */
+} rock_note_t;
+
+typedef struct {
+    rock_note_t *v;
+    size_t       n, cap;
+} rock_notes_t;
+
+/* Gaps under one candidate, as fractions of an even gap: 0.1 is 10% too
+ * long. Sums, so takes pool by adding. */
+typedef struct {
+    int    ok;              /* the candidate kept every stroke */
+    int    n;               /* cycles */
+    double sum[ROCK_SLOTS];
+    double ss[ROCK_SLOTS];  /* squared deviations from the mean */
+    double ns;              /* total length */
+} rock_fit_t;
+
+typedef struct {
+    const rock_report_t *rep;
+    size_t               n_rep;
+    const oid_config_t  *cfg;       /* the thresholds it was played under */
+    uint64_t             start_ns;  /* the first lift */
+    int                  first_slot;
+    int                  cycles;
+    double               cycle_ns;  /* mean length of a cycle */
+    double               wobble, bias;
+    double               left;      /* bias the best candidate leaves */
+    double               up_ms, down_ms;    /* mean gaps as played */
+    int                  loose;     /* the slot whose gap varies most ... */
+    double               loose_ms[2];       /* ... from, to (one deviation) */
+    rock_fit_t           now;       /* under cfg; not ok if cfg loses strokes */
+    rock_fit_t          *grid;      /* per candidate */
+    int                  good;      /* even enough to count */
+    int                  rough;     /* or at least worth an estimate */
+    int                  used;      /* part of the answer */
+} rock_take_t;
+
+enum { ROCK_KEEP, ROCK_EVENER, ROCK_SMALLER, ROCK_STROKES, ROCK_NEW,
+       ROCK_ROUGH, ROCK_DEFAULT };
+
+typedef struct {
+    int        n_good, n_used;
+    int        agree;       /* enough takes tell the same story, clearly */
+    int        fits_now;    /* a rough answer cannot fault the current pair */
+    int        verdict;     /* ROCK_KEEP or why to change */
+    float      mm[2];       /* the answer */
+    int        at_max;      /* ... is the widest candidate on some key */
+    double     limit;       /* a cost this small is as good as the best */
+    rock_fit_t was, will;
+} rock_result_t;
+
+static void *rock_grow(void *v, size_t n, size_t *cap, size_t size) {
+    if (n < *cap)
+        return v;
+    size_t c = *cap ? *cap * 2 : 1024;
+    void  *g = realloc(v, c * size);
+    if (!g) {
+        LOG_ERR("oom");
+        exit(EXIT_FAILURE);     /* passive modes only: nothing is grabbed */
+    }
+    *cap = c;
+    return g;
+}
+
+/* No candidate can still be armed: every one's backplate starts below half
+ * travel. That makes it the end of a take, and unlike a full release it does
+ * not wait for fingers left resting on the keys. */
+static int rock_off(const float mm[2], const analog_config_t *a) {
+    return mm[0] < a->travel_mm / 2 && mm[1] < a->travel_mm / 2;
+}
+
+/* The widest backplate worth trying: inside what analog_config_check accepts
+ * and what rock_off assumes. */
+static int rock_side(const analog_config_t *a, float max_mm) {
+    float room = a->travel_mm - a->actuation_mm - ROCK_STEP_MM;
+    float cond = a->travel_mm - a->conditional_actuation_mm;
+    if (cond < room)             room = cond;
+    if (a->travel_mm / 2 < room) room = a->travel_mm / 2;
+    if (max_mm < room)           room = max_mm;
+    return (int)(room / ROCK_STEP_MM + 0.001f);
+}
+
+static void rock_cand(long g, int side, float mm[2]) {
+    mm[0] = ROCK_STEP_MM * (float)(g / side + 1);
+    mm[1] = ROCK_STEP_MM * (float)(g % side + 1);
+}
+
+/* While armed every backplate crossing is one note, so the notes are read
+ * off the machine's keys after each report. `down` is the keys as of the last
+ * one. Returns the slots crossed, in the order the machine took them. */
+static int rock_crossings(const analog_pair_t *ap, int down[2], int slot[2]) {
+    int now[2] = { ap->machine.k1, ap->machine.k2 }, n = 0;
+    for (int k = 0; k < 2; k++) {
+        if (ap->armed && now[k] != down[k])
+            slot[n++] = k * 2 + now[k];
+        down[k] = ap->armed ? now[k] : 1;       /* arming is a plant */
+    }
+    return n;
+}
+
+/* Run a take's reports through the front-end under `backplate_mm` = mm. */
+static void rock_pass(const rock_report_t *rep, size_t n,
+                      const oid_config_t *cfg, const float mm[2],
+                      rock_notes_t *out) {
+    oid_config_t  c = *cfg;     /* borrows cfg's strings; not freed */
+    analog_pair_t ap;
+    int           down[2] = { 1, 1 }, stretch = 0;
+
+    memset(&ap, 0, sizeof(ap));
+    ap.idx = cfg_trace_pair(cfg);
+    c.pair[ap.idx].mode      = MODE_ANALOG;
+    c.analog.backplate_mm[0] = mm[0];
+    c.analog.backplate_mm[1] = mm[1];
+    out->n = 0;
+
+    int quiet = g_log_quiet, dry = g_no_output;
+    g_log_quiet = g_no_output = 1;
+    for (size_t i = 0; i < n; i++) {
+        int slot[2], was = ap.armed;
+        analog_report(&ap, &c, rep[i].mm, rep[i].t_ns);
+        if (was && !ap.armed)
+            stretch++;
+        int ns = rock_crossings(&ap, down, slot);
+        for (int s = 0; s < ns; s++) {
+            out->v = rock_grow(out->v, out->n, &out->cap, sizeof(*out->v));
+            out->v[out->n++] = (rock_note_t){ rep[i].t_ns, slot[s], stretch };
+        }
+    }
+    g_log_quiet = quiet;
+    g_no_output = dry;
+}
+
+/* How many notes from `i` keep the rock's order within one stretch. */
+static size_t rock_len(const rock_notes_t *v, size_t i) {
+    size_t n = 1;
+    while (i + n < v->n && v->v[i + n].stretch == v->v[i].stretch &&
+           v->v[i + n].slot == (v->v[i].slot + (int)n) % ROCK_SLOTS)
+        n++;
+    return n;
+}
+
+static rock_fit_t rock_measure(const rock_note_t *v, int cycles) {
+    rock_fit_t f = { .ok = 1, .n = cycles };
+    double     m[ROCK_SLOTS] = { 0 };
+    for (int c = 0; c < cycles; c++, v += ROCK_SLOTS) {
+        double len = (double)(v[ROCK_SLOTS].t_ns - v[0].t_ns);
+        f.ns += len;
+        for (int s = 0; s < ROCK_SLOTS; s++) {
+            double x = (double)(v[s + 1].t_ns - v[s].t_ns) * ROCK_SLOTS / len
+                     - 1.0;
+            int    k = v[s].slot;
+            double d = x - m[k];        /* Welford */
+            m[k]     += d / (c + 1);
+            f.ss[k]  += d * (x - m[k]);
+            f.sum[k] += x;
+        }
+    }
+    return f;
+}
+
+/* Measure the take's own strokes in a pass made under some candidate. */
+static rock_fit_t rock_fit(const rock_take_t *t, const rock_notes_t *v) {
+    double near = t->cycle_ns / ROCK_SLOTS;
+    for (size_t i = 0; i < v->n; i++) {
+        double off = (double)v->v[i].t_ns - (double)t->start_ns;
+        if (v->v[i].slot == t->first_slot && off <= near && off >= -near &&
+            rock_len(v, i) >= (size_t)t->cycles * ROCK_SLOTS + 1)
+            return rock_measure(&v->v[i], t->cycles);
+    }
+    return (rock_fit_t){ 0 };
+}
+
+static double rock_wobble(const rock_fit_t *f) {
+    double s = 0;
+    for (int k = 0; k < ROCK_SLOTS; k++) s += f->ss[k];
+    return sqrt(s / ROCK_SLOTS / (f->n - 1));
+}
+
+static double rock_bias(const rock_fit_t *f) {
+    double s = 0;
+    for (int k = 0; k < ROCK_SLOTS; k++)
+        s += (f->sum[k] / f->n) * (f->sum[k] / f->n);
+    return sqrt(s / ROCK_SLOTS);
+}
+
+/* Both together: what the player hears. */
+static double rock_uneven(const rock_fit_t *f) {
+    double s = 0;
+    for (int k = 0; k < ROCK_SLOTS; k++)
+        s += f->ss[k] + f->sum[k] * f->sum[k] / f->n;
+    return sqrt(s / ROCK_SLOTS / f->n);
+}
+
+/* Find the rock in one take's reports and try every candidate on it. Returns
+ * its whole cycles; under ROCK_MIN_CYCLES there is nothing to solve and `t`
+ * holds no grid. The strokes are looked for under the current thresholds and
+ * under a middling backplate, whichever sees more of the rock: a backplate
+ * the player does not always reach would otherwise hide the very strokes that
+ * show it is too small. */
+static int rock_take_init(rock_take_t *t, const rock_report_t *rep, size_t n,
+                          const oid_config_t *cfg, int side) {
+    static rock_notes_t v;
+    const float *now = cfg->analog.backplate_mm;
+    const float  mid[2] = { 0.5f, 0.5f };
+
+    *t = (rock_take_t){ .rep = rep, .n_rep = n, .cfg = cfg, .left = -1 };
+    for (int pass = 0; pass < 2; pass++) {
+        rock_pass(rep, n, cfg, pass ? mid : now, &v);
+        for (size_t i = 0, len; i < v.n; i += len) {
+            len = rock_len(&v, i);
+            /* The lift with nothing after it is the player letting go. */
+            size_t use  = len;
+            int    last = v.v[i + len - 1].slot;
+            if (last == K1_LIFT || last == K2_LIFT)
+                use--;
+            int cycles = use ? (int)((use - 1) / ROCK_SLOTS) : 0;
+            if (cycles <= t->cycles)
+                continue;
+            t->cycles     = cycles;
+            t->start_ns   = v.v[i].t_ns;
+            t->first_slot = v.v[i].slot;
+            rock_fit_t f  = rock_measure(&v.v[i], cycles);
+            t->cycle_ns   = f.ns / cycles;
+            if (cycles >= ROCK_MIN_CYCLES) {
+                t->wobble = rock_wobble(&f);
+                t->bias   = rock_bias(&f);
+                double up = (f.sum[K1_LIFT] + f.sum[K2_LIFT]) / 2 / f.n;
+                t->up_ms   = t->cycle_ns / ROCK_SLOTS / 1e6 * (1 + up);
+                t->down_ms = t->cycle_ns / ROCK_SLOTS / 1e6 * (1 - up);
+                t->loose   = 0;
+                for (int k = 1; k < ROCK_SLOTS; k++)
+                    if (f.ss[k] > f.ss[t->loose]) t->loose = k;
+                double mean = 1 + f.sum[t->loose] / f.n;
+                double sd   = sqrt(f.ss[t->loose] / (f.n - 1));
+                for (int e = 0; e < 2; e++)
+                    t->loose_ms[e] = t->cycle_ns / ROCK_SLOTS / 1e6 *
+                                     (mean + (e ? sd : -sd));
+            }
+        }
+    }
+    if (t->cycles < ROCK_MIN_CYCLES)
+        return t->cycles;
+
+    rock_pass(rep, n, cfg, now, &v);
+    t->now  = rock_fit(t, &v);
+    t->grid = calloc((size_t)side * (size_t)side, sizeof(*t->grid));
+    if (!t->grid) {
+        LOG_ERR("oom");
+        exit(EXIT_FAILURE);
+    }
+    for (long g = 0; g < (long)side * side; g++) {
+        float mm[2];
+        rock_cand(g, side, mm);
+        rock_pass(rep, n, cfg, mm, &v);
+        t->grid[g] = rock_fit(t, &v);
+        if (t->grid[g].ok && (t->left < 0 || rock_bias(&t->grid[g]) < t->left))
+            t->left = rock_bias(&t->grid[g]);
+    }
+    t->good = t->wobble <= ROCK_MAX_WOBBLE &&
+              t->left >= 0 && t->left <= ROCK_MAX_BIAS;
+    t->rough = t->wobble <= ROCK_ROUGH_WOBBLE &&
+               t->left >= 0 && t->left <= ROCK_ROUGH_BIAS;
+    return t->cycles;
+}
+
+/* The end of a take's row, and for one that is not good, what was uneven in
+ * it. A steady rock can still be far from even: with nothing to hear, a finger
+ * that hovers makes notes in close pairs. Widening the backplates only trims
+ * that by a few milliseconds, so solving from it would answer with the widest
+ * pair every time and still be uneven. */
+static void rock_print_judged(const rock_take_t *t) {
+    static const char *const slot[ROCK_SLOTS] = {
+        "the time k1 is up", "the wait from k1 landing to k2 lifting",
+        "the time k2 is up", "the wait from k2 landing to k1 lifting",
+    };
+    if (t->good)
+        printf("good\n");
+    else if (t->left < 0)
+        printf("some strokes stop short\n"
+               "      Land both keys all the way down.\n");
+    else if (t->left > ROCK_MAX_BIAS)
+        printf("up %.0f ms, down %.0f ms\n"
+               "      Those should match. %s\n", t->up_ms, t->down_ms,
+               t->up_ms > t->down_ms
+                   ? "Let both keys rest down longer before the next lift."
+                   : "Lift a little sooner after each landing.");
+    else
+        printf("wobbly\n"
+               "      Mostly %s: anywhere from %.0f to %.0f ms.\n",
+               slot[t->loose], t->loose_ms[0], t->loose_ms[1]);
+}
+
+/* What the solver minimises: the bias, and past ROCK_FREE_MM the width.
+ *
+ * Two different things make a rock uneven. One finger differing from the other
+ * is what a [k1, k2] split corrects. Both fingers staying up longer than they
+ * stay down is a habit, and more so without hearing the notes; only widening
+ * both keys together answers it, without end. Bias alone followed that habit
+ * to the widest pair there was and lost the split on the way: with both keys
+ * against the limit, every such player got the same two numbers. So the mean
+ * width pays its way, while the split between the keys stays free. */
+static double rock_cost(const rock_fit_t *f, const float mm[2]) {
+    double over = ((double)mm[0] + (double)mm[1]) / 2 - ROCK_FREE_MM;
+    double w    = over > 0 ? over * ROCK_WIDTH_COST : 0;
+    double b    = rock_bias(f);
+    return sqrt(b * b + w * w);
+}
+
+static void rock_fit_add(rock_fit_t *a, const rock_fit_t *b) {
+    if (!b->ok || !a->ok) {
+        a->ok = 0;
+        return;
+    }
+    for (int k = 0; k < ROCK_SLOTS; k++) {
+        /* The spread between takes counts too, or takes that disagree would
+         * look as certain as takes that do not. */
+        if (a->n) {
+            double d = b->sum[k] / b->n - a->sum[k] / a->n;
+            a->ss[k] += d * d * a->n * b->n / (a->n + b->n);
+        }
+        a->ss[k]  += b->ss[k];
+        a->sum[k] += b->sum[k];
+    }
+    a->n  += b->n;
+    a->ns += b->ns;
+}
+
+/* Candidate `g` over every used take but `skip`, or as played for g < 0. */
+static rock_fit_t rock_pool(const rock_take_t *t, size_t n, long g,
+                            const rock_take_t *skip) {
+    rock_fit_t f = { .ok = 1 };
+    for (size_t i = 0; i < n; i++)
+        if (t[i].used && &t[i] != skip)
+            rock_fit_add(&f, g < 0 ? &t[i].now : &t[i].grid[g]);
+    return f;
+}
+
+/* The largest cost that cannot be told apart from the best candidate's, or
+ * -1 when no candidate keeps every stroke. The wobble says how finely these
+ * cycles can measure a bias at all: its standard error. */
+static double rock_limit(const rock_take_t *t, size_t n, int side) {
+    double     lo = -1;
+    rock_fit_t best = { 0 };
+    for (long g = 0; g < (long)side * side; g++) {
+        float      mm[2];
+        rock_fit_t f = rock_pool(t, n, g, NULL);
+        rock_cand(g, side, mm);
+        if (f.ok && (lo < 0 || rock_cost(&f, mm) < lo)) {
+            best = f;
+            lo   = rock_cost(&f, mm);
+        }
+    }
+    if (lo < 0)
+        return -1;
+    double se = rock_wobble(&best) / sqrt(best.n);
+    return sqrt(lo * lo + se * se);
+}
+
+/* The smallest pair within `limit`, neither key wider than `ceil` when that
+ * is set, or -1.
+ *
+ * The optimum is flat, so chasing the exact minimum would fit the wobble.
+ * Among pairs that are equally even the smaller wins twice over: alt-tapping
+ * reaches it less easily, and the rock itself feels snappier. */
+static long rock_smallest(const rock_take_t *t, size_t n, int side,
+                          double limit, const float *ceil) {
+    long   pick = -1;
+    int    pick_size = 0;
+    double pick_cost = 0;
+    for (long g = 0; g < (long)side * side; g++) {
+        float mm[2];
+        rock_cand(g, side, mm);
+        if (ceil && (mm[0] > ceil[0] + 1e-4f || mm[1] > ceil[1] + 1e-4f))
+            continue;
+        rock_fit_t f = rock_pool(t, n, g, NULL);
+        if (!f.ok || rock_cost(&f, mm) > limit)
+            continue;
+        int size = (int)(g / side + g % side);
+        if (pick < 0 || size < pick_size ||
+            (size == pick_size && rock_cost(&f, mm) < pick_cost)) {
+            pick = g; pick_size = size; pick_cost = rock_cost(&f, mm);
+        }
+    }
+    return pick;
+}
+
+/* The pair within `limit` closest to `at`, or -1. For evidence too weak to
+ * trust: the wider the limit the less it moves, where picking the smallest
+ * would run off to nothing. */
+static long rock_nearest(const rock_take_t *t, size_t n, int side,
+                         double limit, const float at[2]) {
+    long  pick = -1;
+    float best = 0;
+    for (long g = 0; g < (long)side * side; g++) {
+        float mm[2];
+        rock_cand(g, side, mm);
+        float d = (mm[0] - at[0]) * (mm[0] - at[0]) +
+                  (mm[1] - at[1]) * (mm[1] - at[1]);
+        if (pick >= 0 && d >= best)
+            continue;
+        rock_fit_t f = rock_pool(t, n, g, NULL);
+        if (f.ok && rock_cost(&f, mm) <= limit) {
+            pick = g;
+            best = d;
+        }
+    }
+    return pick;
+}
+
+/* The used take that strays furthest from the others under candidate `g`, or
+ * NULL when they all agree. */
+static rock_take_t *rock_stray(rock_take_t *t, size_t n, long g) {
+    rock_take_t *worst = NULL;
+    double       over  = 1.0;
+    for (size_t i = 0; i < n; i++) {
+        if (!t[i].used)
+            continue;
+        const rock_fit_t *a = &t[i].grid[g];
+        rock_fit_t        b = rock_pool(t, n, g, &t[i]);
+        if (!b.n)
+            continue;
+        double s = 0, wa = rock_wobble(a), wb = rock_wobble(&b);
+        for (int k = 0; k < ROCK_SLOTS; k++) {
+            double d = a->sum[k] / a->n - b.sum[k] / b.n;
+            s += d * d;
+        }
+        double tol = 2.0 * sqrt(wa * wa / a->n + wb * wb / b.n);
+        if (tol < ROCK_AGREE)
+            tol = ROCK_AGREE;
+        if (sqrt(s / ROCK_SLOTS) / tol > over) {
+            over  = sqrt(s / ROCK_SLOTS) / tol;
+            worst = &t[i];
+        }
+    }
+    return worst;
+}
+
+/* An answer from takes that do not settle it: how far they move it from a
+ * sensible starting point, which may be not at all. */
+static void rock_estimate(rock_take_t *t, size_t n, const oid_config_t *cfg,
+                          int side, rock_result_t *r) {
+    const float        *now = cfg->analog.backplate_mm;
+    float               start = ROCK_START * cfg->analog.travel_mm;
+    long                pick = -1;
+
+    if (start > ROCK_STEP_MM * (float)side)
+        start = ROCK_STEP_MM * (float)side;
+    r->n_used = 0;
+    for (size_t i = 0; i < n; i++)
+        r->n_used += t[i].used = r->n_good >= ROCK_WANT_TAKES ? t[i].good
+                                                              : t[i].rough;
+    r->mm[0] = r->mm[1] = start;
+    if (r->n_used && (r->limit = rock_limit(t, n, side)) >= 0)
+        pick = rock_nearest(t, n, side, r->limit, r->mm);
+    if (pick < 0 || pick / side == side - 1 || pick % side == side - 1) {
+        r->verdict = ROCK_DEFAULT;      /* nothing usable, or no end to it */
+        return;
+    }
+    r->verdict = ROCK_ROUGH;
+    rock_cand(pick, side, r->mm);
+    r->was      = rock_pool(t, n, -1, NULL);
+    r->will     = rock_pool(t, n, pick, NULL);
+    r->fits_now = r->was.ok && rock_cost(&r->was, now) <= r->limit;
+}
+
+/* Solve from one or more takes; there is always an answer. A good take that
+ * strays is left out while the rest are still a clear majority. When the good
+ * ones are too few, too different or too wobbly to settle it, `agree` stays 0
+ * and the answer is an estimate or the starting point. */
+static void rock_solve(rock_take_t *t, size_t n, int side, rock_result_t *r) {
+    memset(r, 0, sizeof(*r));
+    for (size_t i = 0; i < n; i++)
+        r->n_good += t[i].used = t[i].good;
+
+    int  left = r->n_good;
+    long pick = -1;
+    while (left >= ROCK_WANT_TAKES && left * 3 > r->n_good * 2) {
+        r->limit = rock_limit(t, n, side);
+        if (r->limit < 0)
+            break;
+        pick = rock_smallest(t, n, side, r->limit, NULL);
+        rock_take_t *stray = rock_stray(t, n, pick);
+        if (!stray) {
+            rock_fit_t f = rock_pool(t, n, pick, NULL);
+            r->agree = rock_wobble(&f) / sqrt(f.n) <= ROCK_MAX_SE;
+            break;
+        }
+        stray->used = 0;
+        left--;
+    }
+    if (!r->agree) {
+        rock_estimate(t, n, t[0].cfg, side, r);
+        return;
+    }
+    r->n_used = left;
+    r->was    = rock_pool(t, n, -1, NULL);
+    r->will   = rock_pool(t, n, pick, NULL);
+
+    const float *now = NULL;
+    int          same = 1;
+    for (size_t i = 0; i < n; i++) {
+        if (!t[i].used)
+            continue;
+        const float *bp = t[i].cfg->analog.backplate_mm;
+        if (now && (now[0] != bp[0] || now[1] != bp[1]))
+            same = 0;
+        now = bp;
+    }
+
+    if (!same) {
+        r->verdict = ROCK_NEW;          /* no one setting to compare with */
+    } else if (!r->was.ok) {
+        r->verdict = ROCK_STROKES;
+    } else if (rock_cost(&r->was, now) > r->limit &&
+               rock_bias(&r->was) - rock_bias(&r->will) >= ROCK_MIN_GAIN) {
+        r->verdict = ROCK_EVENER;
+    } else {
+        /* As even as it gets, but a smaller backplate with the same rhythm
+         * still feels better. Only a clear shrink, and never by widening the
+         * other key. */
+        long  g = rock_smallest(t, n, side, r->limit, now);
+        float mm[2] = { now[0], now[1] };
+        if (g >= 0)
+            rock_cand(g, side, mm);
+        if (now[0] - mm[0] > ROCK_MIN_SHRINK - 1e-4f ||
+            now[1] - mm[1] > ROCK_MIN_SHRINK - 1e-4f) {
+            r->verdict = ROCK_SMALLER;
+            r->will    = rock_pool(t, n, g, NULL);
+            pick       = g;
+        } else {
+            r->verdict = ROCK_KEEP;
+            r->will    = r->was;
+            r->mm[0]   = now[0];
+            r->mm[1]   = now[1];
+            return;
+        }
+    }
+    rock_cand(pick, side, r->mm);
+    r->at_max = pick / side == side - 1 || pick % side == side - 1;
+}
+
+static void rock_print_verdict(const rock_result_t *r) {
+    if (r->verdict == ROCK_KEEP) {
+        printf("Keep your backplate_mm. Nothing here is measurably more even, "
+               "or as even and\nclearly smaller.\n");
+        return;
+    }
+    printf("  backplate_mm: [%.2f, %.2f]\n\n", (double)r->mm[0],
+           (double)r->mm[1]);
+    if (r->verdict == ROCK_DEFAULT) {
+        printf("This is a starting point, not a measurement: these takes "
+               "could not be solved from.\nIf your current setting already "
+               "plays well, keep it.\n");
+        return;
+    }
+    if (r->verdict == ROCK_ROUGH) {
+        if (r->n_good < ROCK_WANT_TAKES)
+            printf("Low confidence: %s good take%s. ",
+                   r->n_good == 0 ? "no" : r->n_good == 1 ? "only one"
+                                                          : "only two",
+                   r->n_good == 1 ? "" : "s");
+        else
+            printf("Low confidence: these takes do not settle it. ");
+        printf("This is a rough estimate, as close\nto a common starting "
+               "point as the takes allow.\n");
+        if (r->fits_now)
+            printf("They fit your current setting about as well, so keep that "
+                   "if it plays well.\n");
+        return;
+    }
+    double was = 100.0 * rock_uneven(&r->was);
+    double will = 100.0 * rock_uneven(&r->will);
+    switch (r->verdict) {
+        case ROCK_EVENER:
+        printf("Evener: %.1f%% uneven instead of %.1f%%.\n", will, was);
+        break;
+        case ROCK_SMALLER:
+        printf("Snappier: about the same rhythm (%.1f%% uneven, was %.1f%%), "
+               "on smaller backplates.\n", will, was);
+        break;
+        case ROCK_STROKES:
+        printf("Your current backplate_mm misses strokes of this rock. This "
+               "one catches them all,\n%.1f%% uneven.\n", will);
+        break;
+        default:
+        printf("%.1f%% uneven.\n", will);
+        break;
+    }
+    if (r->at_max)
+        printf("One key is at the widest backplate tried.\n");
+    const rock_fit_t *f = &r->will;
+    double up = (f->sum[K1_LIFT] + f->sum[K2_LIFT]) / 2 / f->n;
+    if (up > ROCK_AGREE)
+        printf("Both fingers stay up about %.0f%% too long. Landing sooner "
+               "evens that out better than\na wider backplate would.\n",
+               100.0 * up);
+}
+
+/* --- the guided takes --- */
+
+#define CALIB_CYCLES     6      /* fewer is too short a take to count */
+#define CALIB_ENOUGH     20     /* tell the player they can lift off */
+#define CALIB_MAX_TAKES  6      /* then answer with what there is */
+
+typedef struct {
+    const oid_config_t *cfg;
+    int                 side;
+    int                 live;       /* on a terminal: show the running count */
+    int                 taking;     /* a key is past half travel */
+    analog_pair_t       pair;       /* follows the take, only to count */
+    int                 down[2];
+    int                 crossed;
+    rock_report_t      *rep;        /* the take so far */
+    size_t              n_rep, cap_rep;
+    rock_take_t         take[CALIB_MAX_TAKES];
+    int                 n_takes;
+    int                 tried;      /* rocked at all, however briefly */
+    rock_result_t       res;
+} calib_t;
+
+static void calib_init(calib_t *c, const oid_config_t *cfg, int live) {
+    memset(c, 0, sizeof(*c));
+    c->cfg  = cfg;
+    c->side = rock_side(&cfg->analog, ROCK_MAX_MM);
+    c->live = live;
+}
+
+static void calib_free(calib_t *c) {
+    for (int i = 0; i < c->n_takes; i++) {
+        free((void *)c->take[i].rep);
+        free(c->take[i].grid);
+    }
+    free(c->rep);
+    memset(c, 0, sizeof(*c));
+}
+
+/* Both keys are up: judge the take. Returns 1 when calibration is over. */
+static int calib_take_end(calib_t *c) {
+    uint64_t       len = c->rep[c->n_rep - 1].t_ns - c->rep[0].t_ns;
+    rock_take_t    t;
+    int            cycles = rock_take_init(&t, c->rep, c->n_rep, c->cfg,
+                                           c->side);
+    if (c->live)
+        printf("\33[2K\r");
+    if (cycles < CALIB_CYCLES) {
+        free(t.grid);
+        /* A stray stroke is not a failed take. */
+        c->tried |= cycles > 0;
+        if (cycles)
+            printf("  --    too short: %d full cycle%s, keep going to about "
+                   "%d\n", cycles, cycles == 1 ? "" : "s", CALIB_ENOUGH);
+        else if (len > 1000000000ull)
+            printf("  --    no rock in that: plant both keys, then rock "
+                   "without lifting both\n");
+        fflush(stdout);
+        return 0;
+    }
+    c->take[c->n_takes++] = t;
+    c->rep     = NULL;              /* the take owns them now */
+    c->cap_rep = 0;
+    printf("%4d  %5.0f  %6d  %5.1f%%  %4.1f%%  ", c->n_takes,
+           60e9 / t.cycle_ns, cycles, 100.0 * t.wobble, 100.0 * t.bias);
+    rock_print_judged(&t);
+
+    rock_solve(c->take, (size_t)c->n_takes, c->side, &c->res);
+    int done = c->res.agree || c->n_takes == CALIB_MAX_TAKES;
+    if (!done && c->res.n_good >= ROCK_WANT_TAKES)
+        printf("      these takes do not settle it yet, another one will "
+               "help\n");
+    if (!done && c->n_takes == ROCK_WANT_TAKES)
+        printf("      (Ctrl-C now gives you a rough answer from these)\n");
+    fflush(stdout);
+    return done;
+}
+
+/* One report. Returns 1 when calibration is over. */
+static int calib_feed(calib_t *c, const float mm[2], uint64_t t_ns) {
+    int off = rock_off(mm, &c->cfg->analog);
+    if (!c->taking) {
+        if (off)
+            return 0;
+        c->taking  = 1;
+        c->n_rep   = 0;
+        c->crossed = 0;
+        c->down[0] = c->down[1] = 1;
+        memset(&c->pair, 0, sizeof(c->pair));
+        c->pair.idx = cfg_trace_pair(c->cfg);
+    }
+    c->rep = rock_grow(c->rep, c->n_rep, &c->cap_rep, sizeof(*c->rep));
+    c->rep[c->n_rep++] = (rock_report_t){ t_ns, { mm[0], mm[1] } };
+    if (off) {
+        c->taking = 0;
+        return calib_take_end(c);
+    }
+    if (c->live) {
+        int slot[2], quiet = g_log_quiet, dry = g_no_output;
+        g_log_quiet = g_no_output = 1;
+        analog_report(&c->pair, c->cfg, mm, t_ns);
+        g_log_quiet = quiet;
+        g_no_output = dry;
+        int n = rock_crossings(&c->pair, c->down, slot);
+        c->crossed += n;
+        if (n && c->crossed % ROCK_SLOTS == 0) {
+            int cycles = c->crossed / ROCK_SLOTS;
+            printf("\33[2K\r  %d cycles%s", cycles,
+                   cycles >= CALIB_ENOUGH ? ", lift off when you like" : "");
+            fflush(stdout);
+        }
+    }
+    return 0;
+}
+
+/* What it came to. */
+static void calib_report(const calib_t *c, const char *config_path) {
+    const rock_result_t *r = &c->res;
+    putchar('\n');
+    if (r->agree) {
+        printf("%d takes agree", r->n_used);
+        if (r->n_used < r->n_good) {
+            printf(", without take");
+            for (int i = 0; i < c->n_takes; i++)
+                if (c->take[i].good && !c->take[i].used)
+                    printf(" %d", i + 1);
+        }
+        printf(".\n\n");
+    }
+    rock_print_verdict(r);
+    if (r->verdict != ROCK_KEEP) {
+        printf("\nPut that line under `analog:` in %s, then\n"
+               "`sudo systemctl restart evtrill`, and play. Run this again "
+               "any time.\n",
+               strcmp(config_path, DEF_CONFIG) ? config_path : SYS_CONFIG);
+        if (!strcmp(config_path, DEF_CONFIG))
+            printf("(That file does not exist yet: copy %s there first.)\n",
+                   DEF_CONFIG);
+    }
+}
+
+/* -C: guided calibration. Passive like -T, so the player hears and sees
+ * whatever their setup normally does, and evtrill makes no sound itself. The
+ * keys being rocked are typing into this terminal the whole time, so echo is
+ * off and whatever they typed is thrown away before the shell can read it. */
+static int analog_calibrate(const oid_config_t *cfg, const char *config_path,
+                            const char *input_dir) {
+    calib_t c;
+    calib_init(&c, cfg, isatty(STDOUT_FILENO));
+    if (c.side < 1) {
+        LOG_ERR("actuation leaves no room for a backplate");
+        return EXIT_FAILURE;
+    }
+    int idx = cfg_trace_pair(cfg);
+    if (cfg->pair[idx].mode != MODE_ANALOG)
+        LOG_WARN("no pair is in analog mode, so backplate_mm will do nothing "
+                 "until one is");
+
+    g_log_quiet = 1;            /* the thresholds are noise here */
+    analog_dev_t *ad = analog_dev_open(cfg, input_dir, idx, 0);
+    if (!ad) {
+        LOG_ERR("calibration needs an analog keyboard, and none could be "
+                "opened");
+        return EXIT_FAILURE;
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigaction(SIGINT,  &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    struct termios tio;
+    int            tty = tcgetattr(STDIN_FILENO, &tio) == 0;
+    if (tty) {
+        struct termios raw = tio;
+        raw.c_lflag &= ~(tcflag_t)(ECHO | ICANON);
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+    }
+
+    const char *k1n = libevdev_event_code_get_name(EV_KEY, cfg->pair[idx].k1);
+    const char *k2n = libevdev_event_code_get_name(EV_KEY, cfg->pair[idx].k2);
+    printf("Calibrating the rock on %s (k1) and %s (k2). "
+           "backplate_mm is [%.2f, %.2f].\n\n"
+           "Start a metronome if you have one, at about 150 bpm or whatever "
+           "suits you, and\nrock one full cycle, four notes, to each click.\n\n"
+           "  1. Plant both keys.\n"
+           "  2. Rock for about 8 seconds.\n"
+           "  3. Lift both off. That ends the take.\n\n"
+           "Repeat until %d takes agree. Ctrl-C stops early, with a rough answer if there is\n"
+           "anything to go on.\n\n"
+           "take    bpm  cycles  wobble   bias\n",
+           k1n ? k1n : "?", k2n ? k2n : "?",
+           (double)cfg->analog.backplate_mm[0],
+           (double)cfg->analog.backplate_mm[1], ROCK_WANT_TAKES);
+    fflush(stdout);
+
+    int rc = EXIT_FAILURE;
+    while (g_running) {
+        float    mm[2];
+        uint64_t t_ns;
+        int      got = analog_read_pair(ad, cfg, mm, &t_ns);
+        if (got < 0)
+            break;
+        if (got && calib_feed(&c, mm, t_ns))
+            break;
+    }
+    if (c.live)
+        printf("\33[2K\r");
+    if (c.n_takes || c.tried) {
+        if (!c.n_takes)         /* nothing long enough: the starting point */
+            rock_estimate(NULL, 0, cfg, c.side, &c.res);
+        calib_report(&c, config_path);
+        rc = EXIT_SUCCESS;
+    } else {
+        printf("Stopped.\n");
+    }
+    fflush(stdout);
+
+    if (tty) {
+        usleep(100000);         /* let the last strokes arrive */
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &tio);
+    }
+    calib_free(&c);
+    analog_dev_close(ad);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- */
 /* main                                                                      */
 /* ------------------------------------------------------------------------- */
 
@@ -2856,12 +3764,14 @@ static void print_usage(FILE *s, const char *prog) {
         "            software rapid trigger, until both are planted on the\n"
         "            backplate; then they trill until both leave it\n"
         "\n"
-        "usage: %s [-h] [-A|-T] [-c CONFIG] [-i DIR]\n"
+        "usage: %s [-h] [-A|-C|-T] [-c CONFIG] [-i DIR]\n"
         "\n"
         "options:\n"
         "    -h          show this help and exit\n"
         "    -A          analog monitor: print live key travel depth and exit\n"
         "                (for picking thresholds; grabs nothing)\n"
+        "    -C          calibrate: rock a few times and get the backplate_mm\n"
+        "                that makes it even (same pair as -T; grabs nothing)\n"
         "    -T          trace one pair's travel as CSV on stdout until Ctrl-C\n"
         "                (the first analog pair, else the first pair)\n"
         "                (grabs nothing; replay it with the `replay` tool)\n"
@@ -2893,14 +3803,18 @@ main(int argc, char **argv) {
     const char *input_dir   = "/dev/input";
     int         monitor     = 0;
     int         trace       = 0;
+    int         calibrate   = 0;
 
-    for (int opt; (opt = getopt(argc, argv, "hATc:i:")) != -1; ) {
+    for (int opt; (opt = getopt(argc, argv, "hACTc:i:")) != -1; ) {
         switch (opt) {
             case 'h':
             print_usage(stdout, argv[0]);
             return EXIT_SUCCESS;
             case 'A':
             monitor = 1;
+            break;
+            case 'C':
+            calibrate = 1;
             break;
             case 'T':
             trace = 1;
@@ -2928,6 +3842,12 @@ main(int argc, char **argv) {
 
     if (trace) {
         int rc = analog_trace(&cfg, config_path, input_dir);
+        config_free(&cfg);
+        return rc;
+    }
+
+    if (calibrate) {
+        int rc = analog_calibrate(&cfg, config_path, input_dir);
         config_free(&cfg);
         return rc;
     }

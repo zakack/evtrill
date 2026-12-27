@@ -57,6 +57,7 @@ target_link_directories(evtrill PRIVATE
 target_link_libraries(evtrill PRIVATE
     ${LIBEVDEV_LIBRARIES}
     ${LIBYAML_LIBRARIES}
+    m
 )
 
 # Developer tools. Not installed, but deliberately part of the default build:
@@ -66,8 +67,9 @@ target_link_libraries(evtrill PRIVATE
 # produced a `replay` validating configs against rules the daemon no longer
 # had. A few seconds of build time is the cheaper mistake.
 #   ./build/replay TRACE.csv   replay a `evtrill -T` recording
+#   ./build/rocksolve TRACE.csv...  solve backplate_mm from recorded rocks
 #   ./build/machinetest        assertions over the state machine and config
-foreach(tool replay machinetest)
+foreach(tool replay rocksolve machinetest)
     add_executable(${tool} tools/${tool}.c)
 
     target_compile_definitions(${tool} PRIVATE

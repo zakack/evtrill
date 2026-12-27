@@ -164,6 +164,28 @@ _Avoid_: frame, sample, packet
 A recording of one pair's depths, report by report, made with `-T`.
 _Avoid_: session, recording, capture, log
 
+**Calibration**:
+Finding the `backplate_mm` that makes a player's rock even, from a few takes
+(`evtrill -C`).
+_Avoid_: tuning, training, auto-config
+
+**Take**:
+One rock recorded for calibration, from the plant to the lift-off.
+_Avoid_: attempt, round, run
+
+**Cycle**:
+One full rock: each key lifts and lands once, which is four notes.
+_Avoid_: period, loop
+
+**Bias**:
+Unevenness that repeats every cycle. A backplate can correct it.
+_Avoid_: error, offset
+
+**Wobble**:
+Unevenness that differs from cycle to cycle. No setting removes it. Never a
+name for the gesture itself, which is rocking.
+_Avoid_: jitter, noise, scatter
+
 **Corpus**:
 The traces kept in the repo whose filenames state the result the state
 machine must produce.

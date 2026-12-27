@@ -77,7 +77,8 @@ pairs:
 # as soon as it leaves, so every note of a burst lands at the same depth.
 # Arming and disarming emit no notes of their own.
 #
-# Pick numbers against your own hands with `evtrill -A` (live depth), or record
+# `evtrill -C` finds the backplate_mm that makes your rock even. Pick the other
+# numbers against your own hands with `evtrill -A` (live depth), or record
 # with `evtrill -T > trace.csv` and check it with the `replay` tool: recorded
 # alt-tapping should arm the latch zero times.
 #
